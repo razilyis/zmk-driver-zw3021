@@ -61,6 +61,7 @@ LOG_MODULE_REGISTER(zw3021_rpc_commands, CONFIG_ZMK_LOG_LEVEL);
  */
 #define ZW3021_RPC_SCAN_MAX_ID 100
 #define ZW3021_RPC_RESPONSE_MAX 224
+#define ZW3021_STATUS_RESPONSE_MAX 320
 
 /* ===== Minimal JSON helpers (flat objects only, no nesting) ===== */
 
@@ -191,14 +192,24 @@ static void cmd_ping(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
 static void cmd_get_status(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
     ARG_UNUSED(line);
     struct zw3021_status state = zw3021_get_status();
-    char data[ZW3021_RPC_RESPONSE_MAX - 32];
-    snprintf(data, sizeof(data),
-             "{\"busy\":%s,\"sequence\":%u,\"finger_id\":%u,\"result\":%d,"
-             "\"stage\":%u,\"confirm\":%u,\"storage_error\":%s,\"timeout\":%s}",
-             state.busy ? "true" : "false", (unsigned int)state.sequence, state.id, state.result,
-             state.stage, state.confirm, state.storage_error ? "true" : "false",
-             state.result == -ETIMEDOUT ? "true" : "false");
-    rpc_send_ok(req_id, data, tx);
+    /* Format in one buffer to keep the serial RPC thread's stack bounded. */
+    char response[ZW3021_STATUS_RESPONSE_MAX];
+    const char *finger = state.finger < 0 ? "null" : (state.finger ? "true" : "false");
+    int len = snprintf(response, sizeof(response),
+                       "{\"ok\":true,\"req_id\":%d,\"data\":"
+                       "{\"busy\":%s,\"sequence\":%u,\"finger_id\":%u,\"result\":%d,"
+                       "\"stage\":%u,\"confirm\":%u,\"storage_error\":%s,\"timeout\":%s,"
+                       "\"finger\":%s,\"captured\":%u,\"total\":%u,"
+                       "\"match\":\"%s\",\"match_id\":%u,\"match_seq\":%u}}\n",
+                       req_id, state.busy ? "true" : "false", (unsigned int)state.sequence, state.id,
+                       state.result, state.stage, state.confirm, state.storage_error ? "true" : "false",
+                       state.result == -ETIMEDOUT ? "true" : "false", finger, state.captured,
+                       state.total, state.match.state, state.match.id, (unsigned int)state.match.sequence);
+    if (len < 0 || (size_t)len >= sizeof(response)) {
+        rpc_send_error(req_id, "status overflow", tx);
+        return;
+    }
+    tx(response, (size_t)len);
 }
 
 static void cmd_get_fingers(const char *line, int req_id, zw3021_rpc_tx_fn tx) {

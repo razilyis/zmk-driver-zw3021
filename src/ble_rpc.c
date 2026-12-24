@@ -49,8 +49,7 @@ LOG_MODULE_REGISTER(zw3021_ble_rpc, CONFIG_ZMK_LOG_LEVEL);
 
 #define ZW3021_BLE_LINE_MAX 176
 #define ZW3021_BLE_TX_RINGBUF_LEN 512
-/* One notify chunk / ring-buffer read; sized to hold a full RPC response
- * line (ZW3021_RPC_RESPONSE_MAX in rpc_commands.c is 224). */
+/* Larger status responses span multiple MTU-limited notifications. */
 #define ZW3021_BLE_TX_CHUNK_MAX 224
 /* Discard a partial request if no byte has arrived for this long (the BLE
  * counterpart of serial_rpc.c's stale-partial discard -- without it, a

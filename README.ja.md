@@ -288,7 +288,7 @@ Response: {"ok":true,"req_id":<int>,"data":{...}}
 | コマンド | パラメータ | 備考 |
 |---|---|---|
 | `ping` | — | |
-| `get_status` | — | `data.busy` |
+| `get_status` | — | 操作状態、指の接触、登録進捗、直近の照合結果（下記） |
 | `get_fingers` | — | `data.ids`: 文字列が保存されているIDの配列 |
 | `get_finger` | `finger_id` | `data.has_value`、`data.enter`、`data.name` -- **文字列自体は絶対に返さない**が、`name`（後述）はそのまま返す |
 | `update_finger` | `finger_id`, `value` | 文字列を書き込み/上書き（書き込み専用）。最大31文字（`ZW3021_STORAGE_MAX_LEN - 1`）、超過は`value too long`エラーで拒否される |
@@ -300,6 +300,14 @@ Response: {"ok":true,"req_id":<int>,"data":{...}}
 | `enroll_status` | — | `get_status` と同じ応答。 |
 | `refresh_enroll_map` | — | センサーのページ0を読み取る。成功後に各IDを確認する。 |
 | `get_enrolled` | `finger_id` | `valid` と `has_template`。操作受付時に前回の一覧を無効化し、再取得成功時に有効化する。 |
+
+設定サイトはINTの値を `finger` で取得します（接触時true、離した時false、取得失敗時null）。
+`match` は未照合、照合中、一致、不一致、タイムアウト、エラーのいずれかです。
+一致時は `match_id` に指紋ID、`match_seq` に起動後の照合番号が入ります。
+直近の結果は指を離した後や一覧更新後も残ります。登録中の `captured` は読み取り成功回数、
+`total` は必要回数（`enroll-times`、既定3回）です。登録完了はセンサーへの保存成功で確定します。
+USBは200ミリ秒、Bluetoothは通常2秒間隔（登録中は応答後1.5秒）で確認します。
+通信や他の操作で更新が遅れる場合や、短い接触が表示されない場合があります。
 
 **先に指紋を登録してから、出力文字列を設定してください。**
 登録時はハンドシェイク後、センサーへ登録コマンドを送る前に、そのIDの文字列と

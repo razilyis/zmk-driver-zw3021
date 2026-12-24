@@ -99,6 +99,8 @@ K_SEM_DEFINE(zw3021_finger_sem, 0, 1);
  * and both RPC transports. Never hold the spinlock across I/O. */
 static struct k_spinlock state_lock;
 static struct zw3021_status status;
+/* Identification runs independently of the last management request. */
+static struct zw3021_match last_match = {.state = "none"};
 static bool editing_output;
 
 /* Reserve the slot across a flash write without holding a spinlock over I/O.
@@ -330,10 +332,8 @@ static int zw3021_auto_identify(const struct device *uart_dev, uint8_t score_lev
 /* Returns 0 on a fully stored enrollment, -ETIMEDOUT, -EBADMSG, or -EIO. */
 static int zw3021_auto_enroll(const struct device *uart_dev, uint16_t id, uint8_t enroll_times,
                                uint32_t timeout_ms) {
-    /* params = 0x000C:
-     *  bit2=1: don't require per-step status (may not be honored for every
-     *          intermediate capture step -- the receive loop below reads
-     *          until a terminal packet regardless of how many arrive).
+    /* params = 0x0008:
+     *  bit2=0: request capture number and stage reports for the Web UI.
      *  bit3=1: allow overwriting an existing template at this ID, so the
      *          same test ID can be re-enrolled without deleting first.
      *  bit4=0: allow the same finger to be enrolled again under another ID
@@ -341,7 +341,7 @@ static int zw3021_auto_enroll(const struct device *uart_dev, uint16_t id, uint8_
      *  bit5=0: require lifting the finger between captures (safer default).
      */
     uint8_t params[5] = {
-        (uint8_t)(id >> 8), (uint8_t)id, enroll_times, 0x00, 0x0C,
+        (uint8_t)(id >> 8), (uint8_t)id, enroll_times, 0x00, 0x08,
     };
     uint8_t rx[ZW3021_RX_BUF_LEN];
     uint16_t rx_len;
@@ -368,6 +368,16 @@ static int zw3021_auto_enroll(const struct device *uart_dev, uint16_t id, uint8_
         k_spinlock_key_t key = k_spin_lock(&state_lock);
         status.stage = stage;
         status.confirm = confirm;
+        /* PS_AutoEnroll byte 3 is a one-based capture index only for
+         * stages 1-3. The final capture has no finger-lift report. */
+        if (confirm == 0) {
+            if ((stage == 2 || stage == 3) && rx_len >= 3 &&
+                rx[2] > status.captured && rx[2] <= enroll_times) {
+                status.captured = rx[2];
+            } else if (stage >= 4 && stage <= 6) {
+                status.captured = enroll_times;
+            }
+        }
         k_spin_unlock(&state_lock, key);
 
         /* Per the protocol manual, a feature-generation failure at the
@@ -665,32 +675,49 @@ static void zw3021_handle_finger_event(const struct device *dev) {
     const struct zw3021_config *cfg = dev->config;
 
     LOG_INF("zw3021: finger detected");
+    k_spinlock_key_t key = k_spin_lock(&state_lock);
+    last_match.state = "checking";
+    last_match.id = 0;
+    last_match.sequence++;
+    k_spin_unlock(&state_lock, key);
 
-    if (zw3021_power_on_and_handshake(cfg) == 0) {
+    uint16_t match_id = 0;
+    uint16_t score = 0;
+    int ret = zw3021_power_on_and_handshake(cfg);
+    if (ret == 0) {
         LOG_INF("zw3021: identify started");
-        uint16_t match_id = 0;
-        uint16_t score = 0;
-        int ret = zw3021_auto_identify(cfg->uart_dev, cfg->score_level, cfg->identify_timeout_ms,
-                                        &match_id, &score);
-        switch (ret) {
-        case 0:
-            LOG_INF("zw3021: match id=%u score=%u", match_id, score);
-#if IS_ENABLED(CONFIG_ZW3021_STORAGE)
-            zw3021_emit_match_output(match_id);
-#endif
-            break;
-        case -ENOENT:
-            /* zw3021_auto_identify() already logged the specific reason. */
-            break;
-        case -ETIMEDOUT:
-            LOG_WRN("zw3021: identify timeout");
-            break;
-        default:
-            LOG_ERR("zw3021: identify error: %d", ret);
-            break;
-        }
+        ret = zw3021_auto_identify(cfg->uart_dev, cfg->score_level, cfg->identify_timeout_ms,
+                                    &match_id, &score);
     }
 
+    const char *outcome;
+    switch (ret) {
+    case 0:
+        outcome = "matched";
+        LOG_INF("zw3021: match id=%u score=%u", match_id, score);
+        break;
+    case -ENOENT:
+        outcome = "unmatched";
+        break;
+    case -ETIMEDOUT:
+        outcome = "timeout";
+        LOG_WRN("zw3021: identify timeout");
+        break;
+    default:
+        outcome = "error";
+        LOG_ERR("zw3021: identify error: %d", ret);
+        break;
+    }
+
+    key = k_spin_lock(&state_lock);
+    last_match.state = outcome;
+    last_match.id = match_id;
+    k_spin_unlock(&state_lock, key);
+#if IS_ENABLED(CONFIG_ZW3021_STORAGE)
+    if (ret == 0) {
+        zw3021_emit_match_output(match_id);
+    }
+#endif
     zw3021_power_off_and_rearm(cfg);
 }
 
@@ -760,7 +787,9 @@ int zw3021_submit(enum zw3021_request_type type, uint16_t id, uint32_t *sequence
         LOG_WRN("zw3021: busy, dropping request (type=%d)", type);
         return -EBUSY;
     }
+    const struct zw3021_config *cfg = zw3021_dev->config;
     status = (struct zw3021_status){
+        .total = type == ZW3021_REQ_ENROLL ? cfg->enroll_times : 0,
         .sequence = status.sequence == UINT32_MAX ? 1 : status.sequence + 1,
         .type = type,
         .id = id,
@@ -786,7 +815,10 @@ int zw3021_request_read_enrolled(void) { return zw3021_submit(ZW3021_REQ_READ_EN
 struct zw3021_status zw3021_get_status(void) {
     k_spinlock_key_t key = k_spin_lock(&state_lock);
     struct zw3021_status snapshot = status;
+    snapshot.match = last_match;
     k_spin_unlock(&state_lock, key);
+    const struct zw3021_config *cfg = zw3021_dev ? zw3021_dev->config : NULL;
+    snapshot.finger = cfg ? gpio_pin_get_dt(&cfg->int_gpio) : -ENODEV;
     return snapshot;
 }
 

@@ -296,6 +296,12 @@
   .status-k { font-size: 0.7rem; color: var(--text-dim); font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
   .status-v { font-size: 0.9rem; font-weight: 600; line-height: 1.3; }
   .statusbar .spacer { flex: 1; }
+  #matchLabel[data-state="matched"] { color: var(--ok); }
+  #matchLabel[data-state="unmatched"], #matchLabel[data-state="error"],
+  #matchLabel[data-state="timeout"] { color: var(--err); }
+  #enrollProgress { width: 100%; height: 10px; accent-color: var(--accent); margin: 8px 0 14px; }
+  #enrollCount { font-size: .86rem; font-weight: 600; }
+  #enrollContact { color: var(--text-dim); font-size: .8rem; margin-bottom: 8px; }
 
   .banner {
     display: block;
@@ -767,6 +773,19 @@
           <div class="status-v" id="busyLabel">不明</div>
         </div>
       </div>
+      <div class="status-item">
+        <span class="dot" id="fingerDot"></span>
+        <div>
+          <div class="status-k">指の接触</div>
+          <div class="status-v" id="fingerLabel">確認中</div>
+        </div>
+      </div>
+      <div class="status-item">
+        <div>
+          <div class="status-k">直近の照合</div>
+          <div class="status-v" id="matchLabel" role="status">未照合</div>
+        </div>
+      </div>
       <div class="spacer"></div>
       <button id="disconnectBtn" class="btn subtle">切断</button>
     </div>
@@ -922,7 +941,10 @@
         <path class="fp-check" d="M36 49l8 8 16-16"/>
       </svg>
     </div>
-    <p class="modal-text" id="enrollModalText">登録中... センサーに指を乗せてください</p>
+    <div id="enrollContact"></div>
+    <div id="enrollCount"></div>
+    <progress id="enrollProgress" aria-label="読み取り済みの回数" hidden></progress>
+    <p class="modal-text" role="status" id="enrollModalText">登録中... センサーに指を乗せてください</p>
     <p class="modal-elapsed" id="enrollModalElapsed"></p>
     <div class="modal-actions">
       <button id="enrollModalCloseBtn" class="btn">閉じる</button>
@@ -937,8 +959,8 @@
   "use strict";
 
   const SLOT_IDS = [1, 2, 3, 4, 5];
-  const ENROLL_POLL_MS = 1500;
-  const STATUS_POLL_MS = 2000;
+  const USB_POLL_MS = 200;
+  const BLE_POLL_MS = 2000;
   /* Firmware-side storage limits (zw3021_storage.h: ZW3021_STORAGE_MAX_LEN
    * 32 -> at most 31 chars, ZW3021_STORAGE_NAME_MAX_LEN 48 -> at most 47
    * UTF-8 bytes). Validated here too so an over-long input fails with a
@@ -1050,7 +1072,7 @@
         this.onLog("fw", trimmed);
         return;
       }
-      this.onLog("rx", trimmed);
+      if (msg.data?.busy === undefined) this.onLog("rx", trimmed);
       const entry = this.pending.get(msg.req_id);
       if (!entry) {
         if (msg.ok === false) this.onLog("err", "対応するリクエストのないエラー: " + (msg.message || ""));
@@ -1075,7 +1097,9 @@
         }, COMMAND_TIMEOUT_MS);
         this.pending.set(reqId, { resolve, reject, timeoutId });
 
-        this.onLog("tx", JSON.stringify({ cmd, req_id: reqId, finger_id: payload.finger_id }));
+        if (cmd !== "get_status") {
+          this.onLog("tx", JSON.stringify({ cmd, req_id: reqId, finger_id: payload.finger_id }));
+        }
         const bytes = new TextEncoder().encode(line + "\n");
         this.writer.write(bytes).catch((e) => {
           clearTimeout(timeoutId);
@@ -1199,7 +1223,7 @@
         this.onLog("fw", trimmed);
         return;
       }
-      this.onLog("rx", trimmed);
+      if (msg.data?.busy === undefined) this.onLog("rx", trimmed);
       const entry = this.pending.get(msg.req_id);
       if (!entry) {
         if (msg.ok === false) this.onLog("err", "対応するリクエストのないエラー: " + (msg.message || ""));
@@ -1273,7 +1297,9 @@
         }, COMMAND_TIMEOUT_MS);
         this.pending.set(reqId, { resolve, reject, timeoutId });
 
-        this.onLog("tx", JSON.stringify({ cmd, req_id: reqId, finger_id: payload.finger_id }));
+        if (cmd !== "get_status") {
+          this.onLog("tx", JSON.stringify({ cmd, req_id: reqId, finger_id: payload.finger_id }));
+        }
         const bytes = new TextEncoder().encode(line + "\n");
         this._writeChunked(bytes).catch((e) => {
           clearTimeout(timeoutId);
@@ -1390,6 +1416,10 @@
     selectedSlot = null;
     slotDetailBaseline = null;
     slotInfo.clear();
+    renderLiveStatus({});
+    el("matchLabel").textContent = "未照合";
+    el("enrollCount").textContent = "";
+    el("enrollProgress").hidden = true;
     buildSlotGrid();
     clearValue();
     el("slotNameInput").value = "";
@@ -1451,6 +1481,56 @@
 
   el("disconnectBtn").addEventListener("click", () => disconnect(rpc));
 
+  function renderLiveStatus(state) {
+    const contact = state.finger === true ? "接触中" : state.finger === false ? "指なし" : "不明";
+    el("fingerDot").className = state.finger === true ? "dot on" : "dot";
+    el("fingerLabel").textContent = contact;
+    el("enrollContact").textContent = "指の接触　" + contact;
+
+    const checking = state.match === "checking";
+    let activity = state.busy ? "動作中" : "待機中";
+    if (state.busy === undefined) activity = "状態不明";
+    if (state.busy && state.total) {
+      activity = "指" + state.finger_id + " 登録中 " + state.captured + "/" + state.total;
+    }
+    if (checking) activity = "照合中";
+    el("busyDot").className = "dot" + (checking || state.busy ? " busy" : state.busy === false ? " on" : "");
+    el("busyLabel").textContent = activity;
+
+    const results = {
+      none: "未照合", checking: "照合中…", matched: "一致・指" + state.match_id,
+      unmatched: "一致なし", timeout: "タイムアウト", error: "通信エラー"
+    };
+    const label = el("matchLabel");
+    const result = results[state.match] || "不明";
+    const text = state.match_seq ? result + "（#" + state.match_seq + "）" : result;
+    if (label.textContent !== text) label.textContent = text;
+    label.dataset.state = state.match || "";
+  }
+
+  function renderEnrollment(state) {
+    if (!state.total) return;
+    const bar = el("enrollProgress");
+    bar.hidden = false;
+    bar.max = state.total;
+    bar.value = state.captured;
+    el("enrollCount").textContent = "読み取り済み " + state.captured + " / " + state.total + " 回";
+    if (!state.busy) return;
+    let guidance;
+    if (state.confirm === 7) {
+      guidance = "読み取れませんでした。指を置き直してください。";
+    } else if (state.captured === state.total || state.stage >= 4) {
+      guidance = "読み取り終了。指紋データを処理しています。";
+    } else if (state.stage === 2 && state.finger === true) {
+      guidance = "読み取りました。いったん指を離してください。";
+    } else if (state.finger === true || state.stage === 1) {
+      guidance = "読み取り中です。指を動かさないでください。";
+    } else {
+      guidance = (state.captured + 1) + "回目の読み取りです。指を置いてください。";
+    }
+    if (enrollModalText.textContent !== guidance) enrollModalText.textContent = guidance;
+  }
+
   function startStatusPolling() {
     stopStatusPolling();
     const client = rpc;
@@ -1467,17 +1547,17 @@
       inFlight = true;
       try {
         const data = await client.send("get_status");
-        if (rpc !== client || actionPending) return;
-        el("busyDot").className = "dot " + (data.busy ? "busy" : "on");
-        el("busyLabel").textContent = data.busy ? "動作中" : "待機中";
+        if (rpc !== client || actionPending || timer !== statusTimer) return;
+        renderLiveStatus(data);
       } catch (e) {
-        /* transient - next poll will retry */
+        if (rpc === client && !actionPending && timer === statusTimer) renderLiveStatus({});
       } finally {
         inFlight = false;
       }
     };
+    const timer = setInterval(poll, client.label === "Bluetooth" ? BLE_POLL_MS : USB_POLL_MS);
+    statusTimer = timer;
     poll();
-    statusTimer = setInterval(poll, STATUS_POLL_MS);
   }
   function stopStatusPolling() {
     clearInterval(statusTimer);
@@ -1566,9 +1646,12 @@
     const deadline = Date.now() + (enrollment ? ENROLL_WAIT_MS : REQUEST_WAIT_MS);
     while (rpc === client && Date.now() < deadline) {
       const state = await client.send("get_status");
+      if (rpc !== client) throw new Error("切断されました");
+      renderLiveStatus(state);
       if (state.sequence !== accepted.sequence || state.finger_id !== (args.finger_id || 0)) {
         throw new Error("別の操作が開始されたため結果を確認できません。一覧を更新してください。");
       }
+      if (progress) progress(state);
       if (state.busy !== true) {
         if (state.busy === false && state.result === 0) return;
         if (state.storage_error) {
@@ -1583,8 +1666,8 @@
         if (state.timeout) throw new Error("センサーがタイムアウトしました。一覧を更新してください。");
         throw new Error(errors[state.confirm] || "センサー処理に失敗しました（" + state.result + "）。");
       }
-      if (progress) progress(state);
-      await sleep(enrollment ? ENROLL_POLL_MS : ENROLL_MAP_WAIT_MS);
+      const interval = client.label === "Bluetooth" ? 1500 : USB_POLL_MS;
+      await sleep(enrollment ? interval : ENROLL_MAP_WAIT_MS);
     }
     throw new Error("処理の完了を確認できません。一覧を更新してください。");
   }
@@ -1804,6 +1887,9 @@
       invalidateTemplates();
       el("enrollModalTitle").textContent = "指 " + id + " を登録";
       enrollIcon.classList.remove("done");
+      el("enrollProgress").hidden = true;
+      el("enrollCount").textContent = "";
+      el("enrollContact").textContent = "接触状態を確認中";
       enrollModalText.textContent = "センサーの合図に合わせて指を置き、離してください。";
       enrollModal.classList.add("visible");
       const startedAt = Date.now();
@@ -1815,11 +1901,9 @@
       let message;
       let success = false;
       try {
-        await waitForResult(client, "enroll_start", { finger_id: id, confirm_replace: true }, state => {
-          if (rpc !== client) return;
-          if (state.confirm === 7) enrollModalText.textContent = "読み取れませんでした。もう一度指を置いてください。";
-          else if (state.stage) enrollModalText.textContent = "指紋を登録中です。センサーの合図に合わせて指を置き直してください。";
-        });
+        await waitForResult(client, "enroll_start", {
+          finger_id: id, confirm_replace: true
+        }, renderEnrollment);
         success = true;
         message = "指" + id + "を登録しました。出力文字列を設定してください。";
       } catch (e) {
@@ -1827,6 +1911,7 @@
       }
       if (rpc !== client) return;
       clearInterval(enrollElapsedTimer);
+      el("enrollContact").textContent = "";
       enrollIcon.classList.toggle("done", success);
       enrollModalText.textContent = message;
       enrollModalElapsed.textContent = "";

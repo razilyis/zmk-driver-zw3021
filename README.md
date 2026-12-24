@@ -294,7 +294,7 @@ Response: {"ok":true,"req_id":<int>,"data":{...}}
 | Command | Params | Notes |
 |---|---|---|
 | `ping` | — | |
-| `get_status` | — | `data.busy` |
+| `get_status` | — | Management status, finger contact, capture progress and latest identification (below). |
 | `get_fingers` | — | `data.ids`: array of IDs with a stored string |
 | `get_finger` | `finger_id` | `data.has_value`, `data.enter`, `data.name` -- **never returns the string itself**, but `name` (see below) is returned as-is |
 | `update_finger` | `finger_id`, `value` | writes/overwrites the string (write-only); at most 31 chars (`ZW3021_STORAGE_MAX_LEN - 1`), longer values are rejected with `value too long` |
@@ -306,6 +306,16 @@ Response: {"ok":true,"req_id":<int>,"data":{...}}
 | `enroll_status` | — | Same response as `get_status`. |
 | `refresh_enroll_map` | — | Reads sensor page 0. Wait for success before querying individual slots. |
 | `get_enrolled` | `finger_id` | `valid` and `has_template`. Every new request invalidates the previous bitmap until a refresh succeeds. |
+
+The status bar samples `finger` from INT (true, false or null on read failure).
+`match` reports `none`, `checking`, `matched`, `unmatched`, `timeout` or `error`.
+`match_id` identifies the matched slot. `match_seq` increments for each
+identification since boot. The latest result survives finger removal and
+list refreshes. During enrollment, `captured` counts successful captures
+out of `total` (`enroll-times`, default 3). A full bar still requires a
+successful store response. USB polls every 200 ms, Bluetooth every 2 s
+(1.5 s between enrollment responses). Slow links and other operations
+can delay updates. Brief touches may fall between samples.
 
 **Enroll before saving output.** After the handshake, enrollment clears the
 previous string and Enter flag before sending the sensor command. This also

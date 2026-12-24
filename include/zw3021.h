@@ -17,6 +17,12 @@ enum zw3021_request_type {
     ZW3021_REQ_DELETE_BOTH,
 };
 
+struct zw3021_match {
+    const char *state;
+    uint16_t id;
+    uint32_t sequence;
+};
+
 struct zw3021_status {
     uint32_t sequence;
     uint16_t id;
@@ -26,6 +32,10 @@ struct zw3021_status {
     uint8_t stage;
     uint8_t confirm;
     bool storage_error;
+    uint8_t captured;
+    uint8_t total;
+    int finger;
+    struct zw3021_match match;
 };
 
 /* A sequence identifies one accepted request, even across concurrent clients. */
