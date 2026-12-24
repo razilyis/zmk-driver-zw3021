@@ -92,6 +92,7 @@ int zw3021_storage_init(void) {
         return ret;
     }
 
+    zw3021_storage_ensure_key();
     zw3021_storage_ready = true;
     LOG_INF("zw3021: storage ready");
     return 0;
@@ -105,6 +106,9 @@ int zw3021_storage_get(uint16_t id, char *out, size_t out_len) {
     /* Stored entry is [nonce (ZW3021_STORAGE_NONCE_LEN) || ciphertext]. */
     uint8_t blob[ZW3021_STORAGE_NONCE_LEN + ZW3021_STORAGE_MAX_LEN];
     ssize_t ret = nvs_read(&zw3021_nvs, id, blob, sizeof(blob));
+    if (ret < 0) {
+        return (int)ret;
+    }
     if (ret <= (ssize_t)ZW3021_STORAGE_NONCE_LEN) {
         return -ENOENT;
     }
@@ -163,8 +167,13 @@ int zw3021_storage_delete(uint16_t id) {
         return -ENODEV;
     }
 
-    nvs_delete(&zw3021_nvs, id + ZW3021_STORAGE_ENTER_KEY_OFFSET);
-    return nvs_delete(&zw3021_nvs, id);
+    /* Remove the output first. Retrying after a partial failure is safe. */
+    int ret = nvs_delete(&zw3021_nvs, id);
+    if (ret < 0 && ret != -ENOENT) {
+        return ret;
+    }
+    ret = nvs_delete(&zw3021_nvs, id + ZW3021_STORAGE_ENTER_KEY_OFFSET);
+    return ret == -ENOENT ? 0 : ret;
 }
 
 int zw3021_storage_get_enter(uint16_t id, bool *out) {
@@ -175,6 +184,9 @@ int zw3021_storage_get_enter(uint16_t id, bool *out) {
 
     uint8_t value = 0;
     ssize_t ret = nvs_read(&zw3021_nvs, id + ZW3021_STORAGE_ENTER_KEY_OFFSET, &value, sizeof(value));
+    if (ret < 0 && ret != -ENOENT) {
+        return (int)ret;
+    }
     if (ret > 0) {
         *out = value != 0;
     }

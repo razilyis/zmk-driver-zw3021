@@ -4,6 +4,8 @@ English | [日本語](README.ja.md)
 
 ZMK external module driver for the HLK-ZW3021 fingerprint sensor.
 
+[Configuration site](https://razilyis.github.io/zmk-driver-zw3021/)
+
 ## Status
 
 Phase 1 (auto-identify), Phase 3 (enroll/delete/clear), Phase 2
@@ -22,8 +24,9 @@ any) typed out → VCC-D off → wait for INT low → re-arm
 → PS_AutoEnroll / PS_DeleteChar / PS_Empty → result logged → VCC-D off → re-arm
 ```
 
-**Not implemented yet**: battery-life optimization, multiple sensors,
-uppercase/symbol output characters. See "Roadmap" below.
+Output supports up to 31 characters, including uppercase and lowercase
+ASCII letters, digits and `! @ # $ % ^ & * ( ) - _ = + . ,` (US layout).
+Battery-life optimization and multiple sensors remain on the roadmap.
 
 ## Hardware
 
@@ -298,11 +301,26 @@ Response: {"ok":true,"req_id":<int>,"data":{...}}
 | `delete_finger` | `finger_id` | also clears the "send enter" flag; does **not** clear the display name |
 | `set_finger_enter` | `finger_id`, `enter` | toggles the per-ID "send enter" flag independently of the string |
 | `set_finger_name` | `finger_id`, `name` | sets a non-secret display label for the slot (UTF-8, up to `ZW3021_STORAGE_NAME_MAX_LEN - 1` bytes, longer names are rejected with `name too long`), independently of the string |
-| `delete_template` | `finger_id` | wraps `zw3021_request_delete()` -- runs `PS_DeleteChar` on the sensor, permanently removing the enrolled fingerprint template at that ID (irreversible; distinct from `delete_finger`, which only touches the NVS string) |
-| `enroll_start` | `finger_id` | wraps `zw3021_request_enroll()` |
-| `enroll_status` | — | `data.busy` |
-| `refresh_enroll_map` | — | queues a `PS_ReadIndexTable` sensor query (IDs 0-255); poll `get_status` until not busy, then call `get_enrolled` |
-| `get_enrolled` | `finger_id` | `data.valid` (a bitmap has been read since boot), `data.has_template` -- from the last `refresh_enroll_map` result, not a live sensor query |
+| `delete_template` | `finger_id`, optional `delete_output` | Deletes the template. With `delete_output: true`, also deletes the string and Enter flag after sensor success. Keeps the label. |
+| `enroll_start` | `finger_id`, `confirm_replace: true` | Starts enrollment after explicit confirmation. |
+| `enroll_status` | — | Same response as `get_status`. |
+| `refresh_enroll_map` | — | Reads sensor page 0. Wait for success before querying individual slots. |
+| `get_enrolled` | `finger_id` | `valid` and `has_template`. Every new request invalidates the previous bitmap until a refresh succeeds. |
+
+**Enroll before saving output.** After the handshake, enrollment clears the
+previous string and Enter flag before sending the sensor command. This also
+applies to keymap enrollment. A failed or interrupted enrollment can leave
+these settings cleared. The label stays in place. The Web UI requires
+`ping` to return `operations: true` before modifying sensor templates.
+
+Enrollment, template deletion and refresh return a `sequence`. Poll
+`get_status` for that sequence and `finger_id` (0 for refresh). Only
+`busy: false` with `result: 0` confirms success. A negative result indicates
+an error. Check `timeout`, `storage_error`, and enrollment `stage` and
+`confirm` for details. If the sequence changes, the result is unknown.
+If combined deletion reports a storage error, retry `delete_finger`.
+The worker waits up to three seconds for INT to go low before resuming
+management requests. A new rising edge triggers the next identification.
 
 **`get_finger` is deliberately write-only for the actual string.** This
 console has no authentication -- anyone with physical USB access can send
@@ -570,12 +588,6 @@ No raw fingerprint image, template, or stored-string data is ever logged.
   land. `docs/index.html` disables the enroll button, defers its initial
   slot fetch, and shows a countdown for the first 6 seconds after a
   Bluetooth connection to cover this; USB has no such warm-up period.
-- `enroll_status` only reports whether the driver is busy, not
-  success/failure detail for the enrollment attempt in progress -- the
-  Web UI can only tell you when it's done, not whether it succeeded.
-  `refresh_enroll_map`/`get_enrolled` (`PS_ReadIndexTable`) let it confirm
-  afterwards whether a template actually landed at that ID, without
-  needing the device log.
 - `get_enrolled`'s bitmap-to-ID bit order (LSB-first per byte, i.e. bit 0
   of byte 0 = ID 0) is inferred from common practice for this sensor
   family, not stated explicitly in the protocol manual -- confirm it

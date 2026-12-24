@@ -9,6 +9,33 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+enum zw3021_request_type {
+    ZW3021_REQ_ENROLL,
+    ZW3021_REQ_DELETE,
+    ZW3021_REQ_CLEAR,
+    ZW3021_REQ_READ_ENROLLED,
+    ZW3021_REQ_DELETE_BOTH,
+};
+
+struct zw3021_status {
+    uint32_t sequence;
+    uint16_t id;
+    enum zw3021_request_type type;
+    bool busy;
+    int result;
+    uint8_t stage;
+    uint8_t confirm;
+    bool storage_error;
+};
+
+/* A sequence identifies one accepted request, even across concurrent clients. */
+int zw3021_submit(enum zw3021_request_type type, uint16_t id, uint32_t *sequence);
+struct zw3021_status zw3021_get_status(void);
+
+/* Serialize RPC output edits against template changes. */
+bool zw3021_begin_edit(void);
+void zw3021_end_edit(void);
+
 /* Returns 0 if queued, -EBUSY if a request is already pending/running. */
 int zw3021_request_enroll(uint16_t id);
 int zw3021_request_delete(uint16_t id);
@@ -20,12 +47,8 @@ int zw3021_request_clear(void);
  * zw3021_get_enrolled() once it clears. */
 int zw3021_request_read_enrolled(void);
 
-/* True while an enroll/delete/clear/read-enrolled request (or an
- * INT-triggered identify) is queued or actively running. */
+/* Tracks queued and running management requests. */
 bool zw3021_is_busy(void);
 
-/* Fills *has_template from the bitmap fetched by the most recent
- * zw3021_request_read_enrolled() (regardless of how long ago). Returns 0
- * on success, -EAGAIN if no bitmap has been read yet since boot, -EINVAL
- * if id is out of range (0-255). */
+/* Returns -EAGAIN until a successful refresh following the last mutation. */
 int zw3021_get_enrolled(uint16_t id, bool *has_template);

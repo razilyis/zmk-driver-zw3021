@@ -189,7 +189,7 @@
   .btn svg { width: 15px; height: 15px; flex: none; }
 
   /* ---- inputs ---- */
-  input[type=text] {
+  input:is([type=text], [type=password]) {
     background: var(--panel-2);
     border: 1px solid var(--panel-border);
     color: var(--text);
@@ -200,8 +200,8 @@
     width: 100%;
     transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
   }
-  input[type=text]::placeholder { color: var(--text-dim); opacity: 0.7; }
-  input[type=text]:focus {
+  input:is([type=text], [type=password])::placeholder { color: var(--text-dim); opacity: 0.7; }
+  input:is([type=text], [type=password]):focus {
     outline: none;
     border-color: var(--accent);
     background: var(--panel);
@@ -781,7 +781,7 @@
         </button>
       </div>
       <p class="note" style="margin:0;">
-        スロットを選んで、名前・出力文字列・Enter送信・指紋登録を設定します。
+        指紋を登録してから、出力文字列とEnter送信を設定してください。再登録時もこの2項目は解除されます。
       </p>
 
       <div class="slot-grid" id="slotGrid"></div>
@@ -818,9 +818,7 @@
         <summary>出力文字列の保存場所と暗号化について</summary>
         <div class="acc-body note">
           <p>
-            センサー本体のフラッシュ(NVS)にのみ保存されます — このシリアル
-            接続以外でデバイスの外に出ることはなく、このリポジトリに
-            書き込まれることもありません。保存時はチップ固有のIDから導出した
+            出力文字列はマイコンのフラッシュ(NVS)に保存され、照合時にキー入力として送信されます。保存時はチップ固有のIDから導出した
             鍵でAES暗号化されており、フラッシュを単純に読み出しただけでは
             平文は分かりません(ただし基板に直接デバッグ接続して解析するような
             相手までは防げません)。
@@ -841,7 +839,8 @@
           <label class="field-label" for="slotValueInput">出力文字列
             <span class="chip" id="slotValueDisplay">未設定</span>
           </label>
-          <input type="text" id="slotValueInput" placeholder="半角英数字 + ! @ # $ % ^ &amp; * ( ) - _ = + . , (新しい値で上書き)" maxlength="31">
+          <input type="password" id="slotValueInput" autocomplete="new-password" spellcheck="false" autocapitalize="none" autocorrect="off" placeholder="半角英数字 + ! @ # $ % ^ &amp; * ( ) - _ = + . , (新しい値で上書き)" maxlength="31">
+          <label><input type="checkbox" id="showValue"> 入力中の文字列を表示</label>
           <div class="field-help">照合成功時にタイプされる文字列です(最大31文字)。上書きのみ可能で、保存済みの値は表示されません。</div>
         </div>
 
@@ -884,7 +883,11 @@
               <b>指紋テンプレートの削除</b>
               センサー本体に登録された指紋データ自体を完全に削除します(PS_DeleteChar、取り消せません)。
             </div>
-            <button id="slotDeleteTemplateBtn" class="btn danger">指紋テンプレートを削除</button>
+            <button id="slotDeleteTemplateBtn" class="btn danger">指紋のみ削除</button>
+          </div>
+          <div class="dz-row">
+            <div class="dz-desc"><b>指紋と出力設定の削除</b>指紋、文字列、Enter設定を削除します。名前は残ります。</div>
+            <button id="slotDeleteBothBtn" class="btn danger">まとめて削除</button>
           </div>
         </div>
       </div>
@@ -956,7 +959,8 @@
   // takes to surface.
   const COMMAND_TIMEOUT_MS = 20000;
   const ENROLL_MAP_WAIT_MS = 300;
-  const ENROLL_MAP_WAIT_TRIES = 15;
+  const REQUEST_WAIT_MS = 30000;
+  const ENROLL_WAIT_MS = 100000;
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -1001,6 +1005,7 @@
       try { await this.reader?.cancel(); } catch (e) {}
       try { this.reader?.releaseLock(); } catch (e) {}
       try { await this.writer?.close(); } catch (e) {}
+      try { this.writer?.releaseLock(); } catch (e) {}
       try { await this.port?.close(); } catch (e) {}
       this.port = null;
       this.reader = null;
@@ -1070,7 +1075,7 @@
         }, COMMAND_TIMEOUT_MS);
         this.pending.set(reqId, { resolve, reject, timeoutId });
 
-        this.onLog("tx", line);
+        this.onLog("tx", JSON.stringify({ cmd, req_id: reqId, finger_id: payload.finger_id }));
         const bytes = new TextEncoder().encode(line + "\n");
         this.writer.write(bytes).catch((e) => {
           clearTimeout(timeoutId);
@@ -1125,9 +1130,9 @@
       // brace-balance JSON framing (confirmed on real hardware).
       this._writeQueue = Promise.resolve();
       this._chunkSize = BLE_WRITE_CHUNK_INITIAL; /* falls back to BLE_WRITE_CHUNK_MIN on rejection */
+      const decoder = new TextDecoder();
       this._onValueChanged = (event) => {
-        const decoder = new TextDecoder();
-        this.rxBuffer += decoder.decode(event.target.value);
+        this.rxBuffer += decoder.decode(event.target.value, { stream: true });
         this._drainBuffer();
       };
     }
@@ -1144,7 +1149,9 @@
     async connect() {
       const device = await this._step("デバイス選択", () =>
         navigator.bluetooth.requestDevice({ filters: [{ services: [BLE_SERVICE_UUID] }] }));
-      device.addEventListener("gattserverdisconnected", () => this.onDisconnect());
+      this.device = device;
+      this._onDisconnected = () => this.onDisconnect();
+      device.addEventListener("gattserverdisconnected", this._onDisconnected);
 
       const server = await this._step("GATT接続", () => device.gatt.connect());
       const service = await this._step("サービス取得", () => server.getPrimaryService(BLE_SERVICE_UUID));
@@ -1154,10 +1161,11 @@
         () => service.getCharacteristic(BLE_RESPONSE_CHRC_UUID));
       await this._step("通知購読", () => this.responseChar.startNotifications());
       this.responseChar.addEventListener("characteristicvaluechanged", this._onValueChanged);
-      this.device = device;
     }
 
     async disconnect() {
+      this.responseChar?.removeEventListener("characteristicvaluechanged", this._onValueChanged);
+      this.device?.removeEventListener("gattserverdisconnected", this._onDisconnected);
       try { this.device?.gatt?.disconnect(); } catch (e) {}
       this.device = null;
       this.requestChar = null;
@@ -1265,7 +1273,7 @@
         }, COMMAND_TIMEOUT_MS);
         this.pending.set(reqId, { resolve, reject, timeoutId });
 
-        this.onLog("tx", line);
+        this.onLog("tx", JSON.stringify({ cmd, req_id: reqId, finger_id: payload.finger_id }));
         const bytes = new TextEncoder().encode(line + "\n");
         this._writeChunked(bytes).catch((e) => {
           clearTimeout(timeoutId);
@@ -1280,7 +1288,7 @@
 
   let rpc = null;
   let statusTimer = null;
-  let enrollTimer = null;
+  let actionPending = false;
   let enrollElapsedTimer = null;
   let selectedSlot = null;
   const slotInfo = new Map(); // id -> { hasValue: bool, enter: bool }
@@ -1302,6 +1310,8 @@
   }
 
   function logLine(kind, text) {
+    // Also filter echoed requests from serial consoles.
+    if (/"value"\s*:/.test(text)) return;
     const line = document.createElement("div");
     line.className = "log-" + kind;
     const ts = new Date().toLocaleTimeString();
@@ -1320,99 +1330,106 @@
   const BLE_STABILIZE_SECONDS = 6;
   let bleStabilizeTimer = null;
 
+  function updateActions() {
+    const locked = !rpc || actionPending || bleStabilizeTimer !== null;
+    for (const id of ["slotSaveBtn", "slotDeleteBtn", "slotEnrollBtn", "slotDeleteTemplateBtn",
+                      "slotDeleteBothBtn", "refreshFingersBtn"]) {
+      el(id).disabled = locked;
+    }
+  }
+
   function startBleStabilizeCountdown() {
     const note = el("bleStabilizeNote");
-    const enrollBtn = el("slotEnrollBtn");
-    const deleteTemplateBtn = el("slotDeleteTemplateBtn");
-    enrollBtn.disabled = true;
-    deleteTemplateBtn.disabled = true;
     let remaining = BLE_STABILIZE_SECONDS;
-    const tick = () => {
-      note.style.display = "block";
-      note.textContent =
-        `Bluetooth接続の安定を待っています(あと${remaining}秒)... ` +
-        "安定後にスロット一覧を自動取得します。";
+    note.style.display = "block";
+    note.textContent = "Bluetooth接続の安定を待っています…";
+    bleStabilizeTimer = setInterval(() => {
+      remaining--;
+      note.textContent = "Bluetooth接続の安定を待っています（あと" + remaining + "秒）";
       if (remaining <= 0) {
         clearInterval(bleStabilizeTimer);
         bleStabilizeTimer = null;
         note.style.display = "none";
-        enrollBtn.disabled = false;
-        deleteTemplateBtn.disabled = false;
-        // The initial slot fetch deferred by setConnected() (see there):
-        // refresh_enroll_map is a real sensor UART operation and only
-        // becomes reliable once the longer connection interval has taken
-        // effect.
-        if (rpc) refreshFingers();
-        return;
+        refreshFingers();
       }
-      remaining--;
-    };
-    tick();
-    clearInterval(bleStabilizeTimer);
-    bleStabilizeTimer = setInterval(tick, 1000);
+    }, 1000);
+    updateActions();
   }
 
-  function stopBleStabilizeCountdown() {
-    clearInterval(bleStabilizeTimer);
-    bleStabilizeTimer = null;
-    el("bleStabilizeNote").style.display = "none";
-    el("slotEnrollBtn").disabled = false;
-    el("slotDeleteTemplateBtn").disabled = false;
+  function clearValue() {
+    el("slotValueInput").value = "";
+    el("slotValueInput").type = "password";
+    el("showValue").checked = false;
   }
+
+  el("showValue").addEventListener("change", () => {
+    el("slotValueInput").type = el("showValue").checked ? "text" : "password";
+  });
 
   function setConnected(connected) {
     el("connDot").className = "dot " + (connected ? "on" : "off");
-    el("connLabel").textContent = connected ? `${rpc.label}: 接続中` : "未接続";
+    el("connLabel").textContent = connected ? rpc.label + " 接続中" : "未接続";
     connectScreen.style.display = connected ? "none" : "block";
     app.classList.toggle("visible", connected);
     if (connected) {
-      startStatusPolling();
       if (rpc.label === "Bluetooth") {
-        // No immediate refreshFingers here: its refresh_enroll_map is a
-        // real sensor UART operation (VCC-D on + PS_HandShake +
-        // PS_ReadIndexTable), and running it right after connecting --
-        // before the requested longer connection interval has been
-        // negotiated -- hits exactly the condition confirmed on real
-        // hardware to break the sensor's UART handshake, so the first
-        // fetch tended to fail and show every slot as 取得失敗. The
-        // countdown triggers it once the link has settled.
         startBleStabilizeCountdown();
+        startStatusPolling();
       } else {
-        stopBleStabilizeCountdown();
         refreshFingers();
       }
-    } else {
-      stopStatusPolling();
-      stopBleStabilizeCountdown();
-      clearInterval(enrollTimer);
-      enrollTimer = null;
-      selectedSlot = null;
-      slotDetail.style.display = "none";
+      return;
     }
+    stopStatusPolling();
+    clearInterval(bleStabilizeTimer);
+    bleStabilizeTimer = null;
+    el("bleStabilizeNote").style.display = "none";
+    clearInterval(enrollElapsedTimer);
+    enrollModal.classList.remove("visible");
+    actionPending = false;
+    selectedSlot = null;
+    slotDetailBaseline = null;
+    slotInfo.clear();
+    buildSlotGrid();
+    clearValue();
+    el("slotNameInput").value = "";
+    el("slotEnterCheckbox").checked = false;
+    el("slotDetailTitle").textContent = "";
+    el("slotValueDisplay").textContent = "";
+    el("busyLabel").textContent = "確認中";
+    el("busyDot").className = "dot";
+    slotDetail.style.display = "none";
+    debugLog.replaceChildren();
+    toast.style.display = "none";
+    updateActions();
+  }
+
+  async function disconnect(instance) {
+    if (!instance || instance !== rpc) return;
+    rpc = null;
+    instance.onDisconnect = () => {};
+    instance.onLog = () => {};
+    setConnected(false);
+    await instance.disconnect();
   }
 
   async function connectWith(instance) {
-    instance.onLog = logLine;
+    el("connectUsbBtn").disabled = el("connectBleBtn").disabled = true;
     instance.onDisconnect = () => {
-      setConnected(false);
+      if (rpc !== instance) return;
+      disconnect(instance);
       showToast("デバイスが切断されました", true);
     };
     try {
       await instance.connect();
+      rpc = instance;
+      instance.onLog = logLine;
+      setConnected(true);
     } catch (e) {
+      await instance.disconnect();
       showToast("接続に失敗しました: " + e.message, true);
-      return;
-    }
-    // The connection itself succeeded past this point, so keep rpc set
-    // even if the initial ping below fails/times out (e.g. transient BLE
-    // congestion right after connecting) -- losing the reference here
-    // would strand a perfectly usable connection.
-    rpc = instance;
-    setConnected(true);
-    try {
-      await rpc.send("ping");
-    } catch (e) {
-      showToast("ping に失敗しました(接続は維持されます): " + e.message, true);
+    } finally {
+      el("connectUsbBtn").disabled = el("connectBleBtn").disabled = false;
     }
   }
 
@@ -1432,14 +1449,11 @@
     connectWith(new BluetoothRpc());
   });
 
-  el("disconnectBtn").addEventListener("click", async () => {
-    if (!rpc) return;
-    await rpc.disconnect();
-    setConnected(false);
-  });
+  el("disconnectBtn").addEventListener("click", () => disconnect(rpc));
 
   function startStatusPolling() {
     stopStatusPolling();
+    const client = rpc;
     let inFlight = false;
     const poll = async () => {
       // Skip this tick if the previous get_status hasn't come back yet --
@@ -1452,7 +1466,8 @@
       if (inFlight) return;
       inFlight = true;
       try {
-        const data = await rpc.send("get_status");
+        const data = await client.send("get_status");
+        if (rpc !== client || actionPending) return;
         el("busyDot").className = "dot " + (data.busy ? "busy" : "on");
         el("busyLabel").textContent = data.busy ? "動作中" : "待機中";
       } catch (e) {
@@ -1503,88 +1518,127 @@
     nameEl.textContent = (info && info.name) || "";
     nameEl.title = (info && info.name) || "";
     btn.querySelector(".slot-status").textContent =
-      !info ? "取得失敗(再取得してください)" : info.hasValue ? "文字列設定済み" : "文字列未設定";
+      info?.hasValue === undefined ? "文字列の状態不明" : info.hasValue ? "文字列設定済み" : "文字列未設定";
     let templateText = "確認中...";
     if (info && info.templateValid) {
       templateText = info.hasTemplate ? "指紋登録済み" : "指紋未登録";
     } else if (info) {
-      templateText = "指紋:取得失敗";
+      templateText = "指紋の状態不明";
     }
     btn.querySelector(".slot-template-status").textContent = templateText;
   }
 
-  // Wrap any RPC-sending action in this: background get_status polling
-  // otherwise keeps firing on its own timer and competes with the
-  // action's own request/response for the slow (UART-safe) BLE
-  // connection interval, which can delay or even drop the action's
-  // response -- confirmed on real hardware causing both save-command
-  // timeouts and, worse, get_finger responses errors that used to be
-  // silently rendered as "unset" (making a saved value look deleted).
-  async function withStatusPollingPaused(fn) {
-    const wasPolling = !!statusTimer;
+  // Each action owns a single transport. Late responses from a disconnected
+  // session must never update a new session or send commands to its device.
+  async function runAction(action) {
+    if (!rpc || actionPending || bleStabilizeTimer !== null) return;
+    const client = rpc;
+    actionPending = true;
+    updateActions();
     stopStatusPolling();
     try {
-      return await fn();
+      await action(client);
+    } catch (e) {
+      if (rpc === client) showToast(e.message, true);
     } finally {
-      if (wasPolling) startStatusPolling();
+      if (rpc === client) {
+        actionPending = false;
+        updateActions();
+        startStatusPolling();
+      }
     }
   }
 
-  async function refreshFingers() {
-    for (const id of SLOT_IDS) {
-      const btn = el("slot-" + id);
-      if (btn) {
-        btn.querySelector(".slot-status").textContent = "...";
-        btn.querySelector(".slot-template-status").textContent = "確認中...";
+  function invalidateTemplates() {
+    for (const [id, info] of slotInfo) {
+      info.templateValid = false;
+      info.hasTemplate = false;
+      renderSlotStatus(id);
+    }
+  }
+
+  async function waitForResult(client, command, args, progress) {
+    const enrollment = command === "enroll_start";
+    const accepted = await client.send(command, args);
+    if (!Number.isInteger(accepted.sequence)) {
+      throw new Error("操作結果に対応したファームウェアが必要です。");
+    }
+    const deadline = Date.now() + (enrollment ? ENROLL_WAIT_MS : REQUEST_WAIT_MS);
+    while (rpc === client && Date.now() < deadline) {
+      const state = await client.send("get_status");
+      if (state.sequence !== accepted.sequence || state.finger_id !== (args.finger_id || 0)) {
+        throw new Error("別の操作が開始されたため結果を確認できません。一覧を更新してください。");
+      }
+      if (state.busy !== true) {
+        if (state.busy === false && state.result === 0) return;
+        if (state.storage_error) {
+          throw new Error(enrollment ? "出力設定を解除できず、登録を中止しました。" :
+            "指紋は削除済みですが、出力設定の削除に失敗しました。文字列を再度削除してください。");
+        }
+        const errors = {
+          10: "指紋データを統合できませんでした。", 11: "無効な指紋IDです。",
+          31: "指紋の保存領域がいっぱいです。", 34: "このIDにはすでに指紋があります。",
+          37: "登録回数が無効です。", 39: "この指紋は別のIDに登録されています。"
+        };
+        if (state.timeout) throw new Error("センサーがタイムアウトしました。一覧を更新してください。");
+        throw new Error(errors[state.confirm] || "センサー処理に失敗しました（" + state.result + "）。");
+      }
+      if (progress) progress(state);
+      await sleep(enrollment ? ENROLL_POLL_MS : ENROLL_MAP_WAIT_MS);
+    }
+    throw new Error("処理の完了を確認できません。一覧を更新してください。");
+  }
+
+  async function readSlot(client, id, readTemplate) {
+    const info = {};
+    try {
+      const data = await client.send("get_finger", { finger_id: id });
+      if (typeof data.has_value !== "boolean" || typeof data.enter !== "boolean") {
+        throw new Error("出力設定の応答が不正です。");
+      }
+      info.hasValue = data.has_value;
+      info.enter = !!data.enter;
+      info.name = data.name || "";
+    } catch {
+      // Unknown is distinct from a confirmed empty slot.
+    }
+    if (readTemplate && rpc === client) {
+      try {
+        const data = await client.send("get_enrolled", { finger_id: id });
+        info.templateValid = data.valid === true && typeof data.has_template === "boolean";
+        info.hasTemplate = !!data.has_template;
+      } catch {
+        info.templateValid = false;
       }
     }
-    await withStatusPollingPaused(async () => {
-      // Ask the sensor to re-read its fingerprint-template index table so
-      // get_enrolled below reflects current state, not whatever was last
-      // read (possibly nothing, if this is the first refresh since
-      // connecting). Best-effort: if the sensor is busy with something
-      // else, fall through and just report whatever's cached.
-      try {
-        await rpc.send("refresh_enroll_map");
-        for (let i = 0; i < ENROLL_MAP_WAIT_TRIES; i++) {
-          const st = await rpc.send("get_status");
-          if (!st.busy) break;
-          await sleep(ENROLL_MAP_WAIT_MS);
-        }
-      } catch (e) {
-        /* busy or transient - get_enrolled below just returns stale/none */
-      }
+    if (rpc !== client) return;
+    slotInfo.set(id, info);
+    renderSlotStatus(id);
+    if (selectedSlot === id) refreshSlotDetail(id);
+  }
 
-      for (const id of SLOT_IDS) {
-        let gotAny = slotInfo.has(id);
-        const info = slotInfo.get(id) || {};
-        try {
-          const data = await rpc.send("get_finger", { finger_id: id });
-          info.hasValue = !!data.has_value;
-          info.enter = !!data.enter;
-          info.name = data.name || "";
-          gotAny = true;
-        } catch (e) {
-          // Leave any previously known value alone -- a communication
-          // failure is not evidence the stored value is gone.
-        }
-        try {
-          const tdata = await rpc.send("get_enrolled", { finger_id: id });
-          info.templateValid = !!tdata.valid;
-          info.hasTemplate = !!tdata.has_template;
-          gotAny = true;
-        } catch (e) {
-          // Same as above, but for the template-enrolled status.
-        }
-        if (gotAny) slotInfo.set(id, info);
-        renderSlotStatus(id);
-      }
-    });
-    if (selectedSlot !== null) refreshSlotDetail(selectedSlot);
+  async function loadSlots(client) {
+    invalidateTemplates();
+    let valid = false;
+    try {
+      await waitForResult(client, "refresh_enroll_map", {});
+      valid = true;
+    } catch (e) {
+      if (rpc === client) showToast("指紋一覧を取得できません。 " + e.message, true);
+    }
+    for (const id of SLOT_IDS) {
+      if (rpc !== client) return;
+      await readSlot(client, id, valid);
+    }
+  }
+
+  function refreshFingers() {
+    return runAction(loadSlots);
   }
   el("refreshFingersBtn").addEventListener("click", refreshFingers);
 
   function selectSlot(id) {
+    if (selectedSlot === id) return;
     selectedSlot = id;
     for (const otherId of SLOT_IDS) renderSlotStatus(otherId);
     showSlotDetail(id);
@@ -1599,11 +1653,11 @@
   let slotDetailBaseline = null;
 
   function showSlotDetail(id) {
-    const info = slotInfo.get(id) || { hasValue: false, enter: false, name: "" };
+    const info = slotInfo.get(id) || {};
     el("slotDetailTitle").textContent = info.name ? `指 ${id}・${info.name}` : `指 ${id}`;
     el("slotNameInput").value = info.name || "";
-    el("slotValueDisplay").textContent = info.hasValue ? "設定済み" : "未設定";
-    el("slotValueInput").value = "";
+    el("slotValueDisplay").textContent = info.hasValue === undefined ? "状態不明" : info.hasValue ? "設定済み" : "未設定";
+    clearValue();
     el("slotEnterCheckbox").checked = !!info.enter;
     slotDetailBaseline = { id, name: info.name || "", enter: !!info.enter };
     slotDetail.style.display = "block";
@@ -1614,11 +1668,11 @@
   // input, and only syncs the name/enter fields if the user hasn't edited
   // them since they were last set (see slotDetailBaseline above).
   function refreshSlotDetail(id) {
-    const info = slotInfo.get(id) || { hasValue: false, enter: false, name: "" };
+    const info = slotInfo.get(id) || {};
     el("slotDetailTitle").textContent = info.name ? `指 ${id}・${info.name}` : `指 ${id}`;
-    el("slotValueDisplay").textContent = info.hasValue ? "設定済み" : "未設定";
+    el("slotValueDisplay").textContent = info.hasValue === undefined ? "状態不明" : info.hasValue ? "設定済み" : "未設定";
     const b = slotDetailBaseline && slotDetailBaseline.id === id ? slotDetailBaseline : null;
-    if (b) {
+    if (b && info.hasValue !== undefined) {
       const nameInput = el("slotNameInput");
       if (nameInput.value === b.name) {
         nameInput.value = info.name || "";
@@ -1636,11 +1690,16 @@
   el("slotSaveBtn").addEventListener("click", async () => {
     if (selectedSlot === null) return;
     const id = selectedSlot;
+    const originalDetail = slotDetailBaseline;
     const value = el("slotValueInput").value;
     const enter = el("slotEnterCheckbox").checked;
     const name = el("slotNameInput").value;
     const prevInfo = slotInfo.get(id);
-    const nameChanged = name !== (prevInfo ? prevInfo.name || "" : "");
+    if (prevInfo?.hasValue === undefined) {
+      showToast("出力設定を取得できません。一覧を更新してください。", true);
+      return;
+    }
+    const nameChanged = name !== prevInfo.name;
 
     // Validate against the firmware's limits before sending anything, so
     // an over-long/unsupported input fails with a clear message here
@@ -1658,171 +1717,126 @@
       return;
     }
 
-    // Each field is saved independently -- one slow/failed RPC call (most
-    // commonly update_finger under BLE latency) must not silently block
-    // the others from being attempted, or a single timeout looks like
-    // "the whole save failed" even though e.g. the name would have gone
-    // through fine on its own.
-    const failures = [];
-    let valueSaveFailed = false;
-    await withStatusPollingPaused(async () => {
-      if (value) {
+    await runAction(async client => {
+      const failures = [];
+      const fields = [];
+      if (value) fields.push(["update_finger", { value }, "文字列"]);
+      if (enter !== prevInfo.enter) fields.push(["set_finger_enter", { enter }, "Enter設定"]);
+      if (nameChanged) fields.push(["set_finger_name", { name }, "名前"]);
+      if (!fields.length) return;
+      for (const [cmd, args, label] of fields) {
+        if (rpc !== client) return;
         try {
-          await rpc.send("update_finger", { finger_id: id, value });
+          await client.send(cmd, { finger_id: id, ...args });
+          if (rpc !== client) return;
+          if (cmd === "update_finger" && slotDetailBaseline === originalDetail &&
+              el("slotValueInput").value === value) {
+            clearValue();
+          }
         } catch (e) {
-          valueSaveFailed = true;
-          failures.push(`文字列: ${e.message}`);
+          failures.push(label + ": " + e.message);
         }
       }
+      if (rpc !== client) return;
+      if (slotDetailBaseline === originalDetail) slotDetailBaseline = { id, name, enter };
+      showToast(failures.length ? failures.join(" / ") : "指" + id + "を保存しました", !!failures.length);
+      const previous = slotInfo.get(id);
+      await readSlot(client, id, previous?.templateValid);
+    });
+  });
+
+  el("slotDeleteBtn").addEventListener("click", () => {
+    const id = selectedSlot;
+    if (id === null || !confirm("指" + id + "の文字列とEnter設定を削除しますか？")) return;
+    return runAction(async client => {
       try {
-        await rpc.send("set_finger_enter", { finger_id: id, enter });
-      } catch (e) {
-        failures.push(`Enter設定: ${e.message}`);
-      }
-      if (nameChanged) {
-        try {
-          await rpc.send("set_finger_name", { finger_id: id, name });
-        } catch (e) {
-          failures.push(`名前: ${e.message}`);
+        await client.send("delete_finger", { finger_id: id });
+        if (rpc !== client) return;
+        const check = await client.send("get_finger", { finger_id: id });
+        if (check.has_value !== false || check.enter !== false) {
+          throw new Error("出力設定の削除を確認できません。一覧を更新してください。");
         }
+        showToast("指" + id + "の出力設定を削除しました");
+      } finally {
+        if (rpc === client) await readSlot(client, id, slotInfo.get(id)?.templateValid);
       }
     });
-
-    if (failures.length === 0) {
-      showToast(`指${id}を保存しました`);
-    } else {
-      showToast(`一部保存に失敗しました: ${failures.join(" / ")}`, true);
-    }
-    // Only clear the write-only value field if it actually saved (or
-    // wasn't touched) -- if it failed, keep what the user typed so they
-    // don't have to retype it to retry.
-    if (!valueSaveFailed) {
-      el("slotValueInput").value = "";
-    }
-    // The fields now reflect what the user asked to store; make them the
-    // new baseline so the follow-up refresh can sync them from the
-    // device's actual state (including a failed partial save).
-    slotDetailBaseline = { id, name, enter };
-    refreshFingers();
   });
 
-  el("slotDeleteBtn").addEventListener("click", async () => {
-    if (selectedSlot === null) return;
+  async function requireOperations(client) {
+    const capabilities = await client.send("ping");
+    if (!capabilities.operations) {
+      throw new Error("指紋の変更には操作結果の通知に対応したファームウェアが必要です。");
+    }
+  }
+
+  function deleteTemplate(both) {
     const id = selectedSlot;
-    if (!confirm(`指${id}の保存された文字列とEnter設定を削除しますか?(指紋テンプレート自体は消えません)`)) return;
-    try {
-      await withStatusPollingPaused(() => rpc.send("delete_finger", { finger_id: id }));
-      showToast(`指${id}の文字列を削除しました`);
-      refreshFingers();
-    } catch (e) {
-      showToast("削除に失敗しました: " + e.message, true);
-    }
-  });
+    const target = both ? "指紋・文字列・Enter設定" : "指紋のみ（文字列とEnter設定は残ります）";
+    if (id === null || !confirm("指" + id + "の" + target + "を削除しますか？ 取り消せません。")) return;
+    return runAction(async client => {
+      await requireOperations(client);
+      if (rpc !== client) return;
+      invalidateTemplates();
+      try {
+        await waitForResult(client, "delete_template", { finger_id: id, delete_output: both });
+        if (rpc === client) showToast("指" + id + (both ? "の指紋と出力設定" : "の指紋") + "を削除しました");
+      } finally {
+        if (rpc === client) await loadSlots(client);
+      }
+    });
+  }
 
-  el("slotDeleteTemplateBtn").addEventListener("click", async () => {
-    if (selectedSlot === null) return;
-    const id = selectedSlot;
-    if (!confirm(`指${id}の指紋テンプレートをセンサーから完全に削除します。この操作は取り消せません。よろしいですか?`)) return;
-    try {
-      await withStatusPollingPaused(async () => {
-        await rpc.send("delete_template", { finger_id: id });
-        // PS_DeleteChar runs on the sensor worker thread, same as
-        // enroll_start; wait for it to finish before refreshing so the
-        // template-status display doesn't show stale (pre-delete) data.
-        for (let i = 0; i < ENROLL_MAP_WAIT_TRIES; i++) {
-          const st = await rpc.send("get_status");
-          if (!st.busy) break;
-          await sleep(ENROLL_MAP_WAIT_MS);
-        }
-      });
-      showToast(`指${id}の指紋テンプレートを削除しました`);
-      refreshFingers();
-    } catch (e) {
-      showToast("削除に失敗しました: " + e.message, true);
-    }
-  });
-
-  /* ---- enroll modal ---- */
+  el("slotDeleteTemplateBtn").addEventListener("click", () => deleteTemplate(false));
+  el("slotDeleteBothBtn").addEventListener("click", () => deleteTemplate(true));
 
   const enrollModal = el("enrollModal");
   const enrollIcon = el("enrollIcon");
   const enrollModalText = el("enrollModalText");
   const enrollModalElapsed = el("enrollModalElapsed");
 
-  el("slotEnrollBtn").addEventListener("click", async () => {
-    if (selectedSlot === null) return;
+  el("slotEnrollBtn").addEventListener("click", () => {
     const id = selectedSlot;
-    // Stop background get_status polling *before* sending enroll_start,
-    // not after it resolves -- otherwise polls already in flight keep
-    // competing with enroll_start's own request/response on the slow
-    // BLE connection interval and can delay its ack past the client
-    // timeout (confirmed on real hardware).
-    stopStatusPolling();
-    try {
-      await rpc.send("enroll_start", { finger_id: id });
-    } catch (e) {
-      showToast("登録の開始に失敗しました: " + e.message, true);
-      startStatusPolling();
-      return;
-    }
-    openEnrollModal(id);
-  });
-
-  function openEnrollModal(id) {
-    el("enrollModalTitle").textContent = `指 ${id} を登録`;
-    enrollIcon.classList.remove("done");
-    enrollModalText.textContent = "登録中... センサーに指を乗せてください(合図があったら離し、再度乗せてください)";
-    const startedAt = Date.now();
-    const updateElapsed = () => {
-      const secs = Math.floor((Date.now() - startedAt) / 1000);
-      enrollModalElapsed.textContent = `経過時間: ${secs}秒 (最大約60秒、複数回のキャプチャが必要です)`;
-    };
-    updateElapsed();
-    clearInterval(enrollElapsedTimer);
-    enrollElapsedTimer = setInterval(updateElapsed, 1000);
-    enrollModal.classList.add("visible");
-
-    // get_status polling was already stopped before enroll_start was sent
-    // (see the click handler above); this is just a safety net.
-    stopStatusPolling();
-
-    clearInterval(enrollTimer);
-    let enrollPollInFlight = false;
-    enrollTimer = setInterval(async () => {
-      if (enrollPollInFlight) return;
-      enrollPollInFlight = true;
+    if (id === null || !confirm("指" + id + "に登録しますか？ 既存の指紋は上書きされます。登録前に保存文字列とEnter設定を解除します。登録に失敗しても元に戻せません。")) return;
+    return runAction(async client => {
+      await requireOperations(client);
+      if (rpc !== client) return;
+      invalidateTemplates();
+      el("enrollModalTitle").textContent = "指 " + id + " を登録";
+      enrollIcon.classList.remove("done");
+      enrollModalText.textContent = "センサーの合図に合わせて指を置き、離してください。";
+      enrollModal.classList.add("visible");
+      const startedAt = Date.now();
+      const tick = () => {
+        enrollModalElapsed.textContent = "経過時間 " + Math.floor((Date.now() - startedAt) / 1000) + "秒";
+      };
+      tick();
+      enrollElapsedTimer = setInterval(tick, 1000);
+      let message;
+      let success = false;
       try {
-        const data = await rpc.send("enroll_status");
-        if (!data.busy) {
-          clearInterval(enrollTimer);
-          enrollTimer = null;
-          clearInterval(enrollElapsedTimer);
-          enrollElapsedTimer = null;
-          enrollIcon.classList.add("done");
-          enrollModalText.textContent = "登録処理が終了しました。" +
-            "成功/失敗の詳細はセンサーのログでのみ確認できます(このRPCは区別しません)。";
-          enrollModalElapsed.textContent = "下の一覧を更新して結果を確認してください。";
-          startStatusPolling();
-          if (selectedSlot !== null) refreshFingers();
-        }
+        await waitForResult(client, "enroll_start", { finger_id: id, confirm_replace: true }, state => {
+          if (rpc !== client) return;
+          if (state.confirm === 7) enrollModalText.textContent = "読み取れませんでした。もう一度指を置いてください。";
+          else if (state.stage) enrollModalText.textContent = "指紋を登録中です。センサーの合図に合わせて指を置き直してください。";
+        });
+        success = true;
+        message = "指" + id + "を登録しました。出力文字列を設定してください。";
       } catch (e) {
-        /* transient - next poll will retry */
-      } finally {
-        enrollPollInFlight = false;
+        message = "指" + id + "の登録結果 — " + e.message;
       }
-    }, ENROLL_POLL_MS);
-  }
+      if (rpc !== client) return;
+      clearInterval(enrollElapsedTimer);
+      enrollIcon.classList.toggle("done", success);
+      enrollModalText.textContent = message;
+      enrollModalElapsed.textContent = "";
+      if (!enrollModal.classList.contains("visible")) showToast(message, !success);
+      await loadSlots(client);
+    });
+  });
 
   el("enrollModalCloseBtn").addEventListener("click", () => {
     enrollModal.classList.remove("visible");
-    clearInterval(enrollElapsedTimer);
-    enrollElapsedTimer = null;
-    // Deliberately leaves enrollTimer running if the enrollment is still
-    // in progress: the firmware keeps enrolling whether or not the modal
-    // is visible, and that poll is what restarts status polling and
-    // refreshes the list when the sensor finishes. Killing it here (as
-    // this used to) left status polling stopped for the rest of the
-    // session, freezing the ステータス display.
   });
 })();
 </script>

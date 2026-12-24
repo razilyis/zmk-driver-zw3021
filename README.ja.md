@@ -4,6 +4,8 @@
 
 HLK-ZW3021指紋センサー用のZMK外部モジュールドライバ。
 
+[ZW3021 設定サイト](https://razilyis.github.io/zmk-driver-zw3021/)
+
 ## ステータス
 
 Phase 1（自動照合）、Phase 3（登録/削除/消去）、Phase 2（照合成功時の
@@ -21,6 +23,9 @@ UI、`docs/index.html`）を実装済み:
 → 同じワーカースレッドにキュー → VCC-D ON → PS_HandShake
 → PS_AutoEnroll / PS_DeleteChar / PS_Empty → 結果をログ出力 → VCC-D OFF → 再アーム
 ```
+
+出力は最大31文字で、半角英大文字・小文字、数字、記号
+`! @ # $ % ^ & * ( ) - _ = + . ,`（US配列）に対応します。
 
 **未実装**: バッテリー消費最適化、複数センサー対応。「Roadmap」参照。
 
@@ -290,11 +295,25 @@ Response: {"ok":true,"req_id":<int>,"data":{...}}
 | `delete_finger` | `finger_id` | 「Enter送信」フラグも消す；表示名は**消さない** |
 | `set_finger_enter` | `finger_id`, `enter` | 文字列とは独立に、ID毎の「Enter送信」フラグを切り替え |
 | `set_finger_name` | `finger_id`, `name` | 文字列とは独立に、スロットの非機密な表示ラベルを設定（UTF-8、`ZW3021_STORAGE_NAME_MAX_LEN - 1`バイトまで、超過は`name too long`エラーで拒否される） |
-| `delete_template` | `finger_id` | `zw3021_request_delete()`をラップ -- センサー上で`PS_DeleteChar`を実行し、そのIDに登録された指紋テンプレートを完全に削除する（取り消し不可；NVS文字列のみ触る`delete_finger`とは別物） |
-| `enroll_start` | `finger_id` | `zw3021_request_enroll()`をラップ |
-| `enroll_status` | — | `data.busy` |
-| `refresh_enroll_map` | — | `PS_ReadIndexTable`センサークエリ(ID 0-255)をキューする；`get_status`がbusyでなくなるまでポーリングしてから`get_enrolled`を呼ぶ |
-| `get_enrolled` | `finger_id` | `data.valid`（起動後にビットマップが読まれたか）、`data.has_template` -- 直近の`refresh_enroll_map`結果からの値で、その場でセンサーに問い合わせるわけではない |
+| `delete_template` | `finger_id`、任意の `delete_output` | 指紋を削除。`delete_output: true` なら成功後に文字列とEnter設定も削除。表示名は保持。 |
+| `enroll_start` | `finger_id`、`confirm_replace: true` | 確認後に指紋登録を開始。 |
+| `enroll_status` | — | `get_status` と同じ応答。 |
+| `refresh_enroll_map` | — | センサーのページ0を読み取る。成功後に各IDを確認する。 |
+| `get_enrolled` | `finger_id` | `valid` と `has_template`。操作受付時に前回の一覧を無効化し、再取得成功時に有効化する。 |
+
+**先に指紋を登録してから、出力文字列を設定してください。**
+登録時はハンドシェイク後、センサーへ登録コマンドを送る前に、そのIDの文字列と
+Enter設定を解除します。キーマップからの登録も同様です。途中で失敗した場合も
+解除した設定は戻りません。表示名は残ります。設定サイトから指紋を登録・削除するには、
+`ping` が `operations: true` を返すファームウェアが必要です。
+
+登録・指紋削除・一覧更新の受付時に `sequence` が返ります。`get_status` で
+同じ `sequence` と `finger_id`（一覧更新は0）を確認し、`busy: false` かつ
+`result: 0` なら成功です。負の値は失敗を示します。`timeout`、`storage_error`、
+登録時の `stage` と `confirm` で詳細を確認できます。番号が変わった場合は結果不明です。
+まとめて削除した際に保存領域のエラーが出た場合は `delete_finger` を再実行してください。
+INTがHighのままでも最大3秒で待機を切り上げ、管理操作を再開します。
+次の照合は新しい立ち上がりで始まります。
 
 **`get_finger`は実際の文字列に関して意図的に書き込み専用。** このコンソール
 には認証が無い — 物理的なUSBアクセスさえあれば誰でもRPCコマンドを送れる
@@ -562,11 +581,6 @@ on layer <N>`とログ出力し、一切転送しない。
   ボタンを無効化し、最初のスロット一覧取得も安定後まで遅延させ、
   カウントダウンを表示してこれをカバーする；USBにはこの待機期間は
   無い。
-- `enroll_status`はドライバがbusyかどうかだけを報告し、進行中の登録
-  試行の成功/失敗の詳細は報告しない — Web UIは終わったことは分かるが
-  成功したかどうかは分からない。`refresh_enroll_map`/`get_enrolled`
-  （`PS_ReadIndexTable`）を使えば、デバイスログを見なくても、そのIDに
-  実際にテンプレートが登録されたかを後から確認できる。
 - `get_enrolled`のビットマップ↔ID対応のビット順（1バイト内でLSBが
   小さいID、すなわちbyte 0のbit 0 = ID 0）は、このセンサー系列の一般的
   な慣例からの推測であり、プロトコルマニュアルに明記されているわけでは

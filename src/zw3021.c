@@ -25,7 +25,7 @@
 #include <zephyr/drivers/uart.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
-#include <zephyr/sys/atomic.h>
+#include <zephyr/spinlock.h>
 
 #if IS_ENABLED(CONFIG_ZW3021_STORAGE)
 #include "zw3021_storage.h"
@@ -66,6 +66,7 @@ BUILD_ASSERT(DT_NUM_INST_STATUS_OKAY(DT_DRV_COMPAT) <= 1, "zw3021: only one inst
  * relative to the enroll/identify timeouts below. */
 #define ZW3021_QUICK_CMD_TIMEOUT_MS 1000
 #define ZW3021_REARM_POLL_MS 20
+#define ZW3021_REARM_TIMEOUT_MS 3000
 
 #define ZW3021_RX_BUF_LEN 16
 
@@ -81,18 +82,6 @@ struct zw3021_config {
     uint8_t enroll_times;
 };
 
-enum zw3021_request_type {
-    ZW3021_REQ_ENROLL,
-    ZW3021_REQ_DELETE,
-    ZW3021_REQ_CLEAR,
-    ZW3021_REQ_READ_ENROLLED,
-};
-
-struct zw3021_request {
-    enum zw3021_request_type type;
-    uint16_t id;
-};
-
 static const struct uart_config zw3021_uart_cfg = {
     .baudrate = 57600,
     .parity = UART_CFG_PARITY_NONE,
@@ -106,19 +95,32 @@ static const struct device *zw3021_dev;
 static struct gpio_callback zw3021_int_cb;
 K_SEM_DEFINE(zw3021_finger_sem, 0, 1);
 
-static struct zw3021_request zw3021_pending_request;
-/* 0 = idle, 1 = a request is queued or running. Atomic because
- * zw3021_queue_request() can be called concurrently from the serial RPC
- * thread, the BLE RPC thread, and behavior invocations -- a plain
- * check-then-set bool let two callers both claim the single request slot. */
-static atomic_t zw3021_request_busy;
+/* Keep status and bitmap snapshots consistent across the worker, behaviors
+ * and both RPC transports. Never hold the spinlock across I/O. */
+static struct k_spinlock state_lock;
+static struct zw3021_status status;
+static bool editing_output;
+
+/* Reserve the slot across a flash write without holding a spinlock over I/O.
+ * A behavior can submit from a different context while RPC is running. */
+bool zw3021_begin_edit(void) {
+    k_spinlock_key_t key = k_spin_lock(&state_lock);
+    bool available = !editing_output && !status.busy;
+    if (available) {
+        editing_output = true;
+    }
+    k_spin_unlock(&state_lock, key);
+    return available;
+}
+
+void zw3021_end_edit(void) {
+    k_spinlock_key_t key = k_spin_lock(&state_lock);
+    editing_output = false;
+    k_spin_unlock(&state_lock, key);
+}
+
 K_SEM_DEFINE(zw3021_request_sem, 0, 1);
 
-/* Last bitmap fetched by ZW3021_REQ_READ_ENROLLED, and whether one has
- * ever been fetched since boot. Only the zw3021 worker thread (producer)
- * and zw3021_get_enrolled() (consumer, called from RPC command context)
- * touch these; a torn read racing a refresh is a stale/next-poll-fixes-
- * itself status glitch, not a correctness issue worth locking for. */
 static uint8_t zw3021_enrolled_bitmap[ZW3021_INDEX_TABLE_LEN];
 static bool zw3021_enrolled_bitmap_valid;
 
@@ -363,6 +365,10 @@ static int zw3021_auto_enroll(const struct device *uart_dev, uint16_t id, uint8_
 
         uint8_t confirm = rx[0];
         uint8_t stage = rx[1];
+        k_spinlock_key_t key = k_spin_lock(&state_lock);
+        status.stage = stage;
+        status.confirm = confirm;
+        k_spin_unlock(&state_lock, key);
 
         /* Per the protocol manual, a feature-generation failure at the
          * capture stage (07 at stage 02) doesn't end the enrollment: the
@@ -514,13 +520,19 @@ static void zw3021_power_off_and_rearm(const struct zw3021_config *cfg) {
     gpio_pin_set_dt(&cfg->power_en_gpio, 0);
     LOG_INF("zw3021: VCC-D disabled");
 
+    int64_t deadline = k_uptime_get() + ZW3021_REARM_TIMEOUT_MS;
     while (gpio_pin_get_dt(&cfg->int_gpio) > 0) {
+        if (k_uptime_get() >= deadline) {
+            /* Rising-edge IRQ stays armed. A held finger cannot retrigger it. */
+            LOG_WRN("zw3021: INT still high, waiting for next rising edge");
+            break;
+        }
         k_sleep(K_MSEC(ZW3021_REARM_POLL_MS));
     }
 }
 
 #if IS_ENABLED(CONFIG_ZW3021_STORAGE)
-/* Virtual output keyboard: 52 positions reserved at the end of the keymap
+/* Virtual output keyboard: 54 positions reserved at the end of the keymap
  * (row 4 in the moNa2 matrix transform, unreachable by real kscan hardware
  * -- see boards/shields/mona2/mona2.dtsi in zmk-config-moNa2-v2), bound on
  * default_layer to '0'-'9', 'a'-'z', the US-keyboard top-row symbols
@@ -603,7 +615,7 @@ static void zw3021_emit_position(uint32_t position) {
 static void zw3021_emit_char(char c) {
     int offset = zw3021_char_to_offset(c);
     if (offset < 0) {
-        LOG_WRN("zw3021: output: unsupported character 0x%02x, skipping", (uint8_t)c);
+        LOG_WRN("zw3021: output: unsupported character, skipping");
         return;
     }
 
@@ -682,102 +694,113 @@ static void zw3021_handle_finger_event(const struct device *dev) {
     zw3021_power_off_and_rearm(cfg);
 }
 
-static void zw3021_handle_request_event(const struct device *dev, const struct zw3021_request *req) {
-    const struct zw3021_config *cfg = dev->config;
-
-    if (zw3021_power_on_and_handshake(cfg) == 0) {
-        switch (req->type) {
-        case ZW3021_REQ_ENROLL: {
-            LOG_INF("zw3021: enroll started, id=%u times=%u", req->id, cfg->enroll_times);
-            int ret =
-                zw3021_auto_enroll(cfg->uart_dev, req->id, cfg->enroll_times, cfg->enroll_timeout_ms);
-            if (ret == 0) {
-                LOG_INF("zw3021: enroll stored id=%u", req->id);
-            } else {
-                LOG_WRN("zw3021: enroll failed: %d", ret);
-            }
-            break;
-        }
-        case ZW3021_REQ_DELETE: {
-            int ret = zw3021_delete_char(cfg->uart_dev, req->id, 1);
-            if (ret == 0) {
-                LOG_INF("zw3021: deleted id=%u", req->id);
-            } else {
-                LOG_WRN("zw3021: delete failed: %d", ret);
-            }
-            break;
-        }
-        case ZW3021_REQ_CLEAR: {
-            int ret = zw3021_empty_database(cfg->uart_dev);
-            if (ret == 0) {
-                LOG_INF("zw3021: database cleared");
-            } else {
-                LOG_WRN("zw3021: clear failed: %d", ret);
-            }
-            break;
-        }
-        case ZW3021_REQ_READ_ENROLLED: {
-            uint8_t bitmap[ZW3021_INDEX_TABLE_LEN];
-            int ret = zw3021_read_index_table(cfg->uart_dev, 0, bitmap);
-            if (ret == 0) {
-                memcpy(zw3021_enrolled_bitmap, bitmap, sizeof(bitmap));
-                zw3021_enrolled_bitmap_valid = true;
-                LOG_INF("zw3021: read enrolled-id bitmap ok");
-            } else {
-                LOG_WRN("zw3021: read enrolled-id bitmap failed: %d", ret);
-            }
-            break;
-        }
-        }
+static int zw3021_run_request(const struct zw3021_config *cfg, struct zw3021_status *req) {
+    int ret = zw3021_power_on_and_handshake(cfg);
+    if (ret != 0) {
+        return ret;
     }
 
-    /* Clear busy before the power-off/INT-low re-arm wait below: with a
-     * finger still resting on the sensor after an enrollment, that wait
-     * lasts until the finger lifts, and reporting busy for its whole
-     * duration made the Web UI's enroll modal (and the wait loops in its
-     * refresh/delete flows) hang on a long-finished operation. The request
-     * slot really is free again at this point -- a request queued during
-     * the re-arm wait is simply picked up on the worker's next loop
-     * iteration, after this re-arm completes. */
-    atomic_clear(&zw3021_request_busy);
-
-    zw3021_power_off_and_rearm(cfg);
+    switch (req->type) {
+    case ZW3021_REQ_ENROLL:
+#if IS_ENABLED(CONFIG_ZW3021_STORAGE)
+        /* Revoke the old binding before the sensor can overwrite it. Even a
+         * lost final ACK or a reset after storage cannot restore that binding. */
+        ret = zw3021_storage_delete(req->id);
+        if (ret != 0) {
+            req->storage_error = true;
+            return ret;
+        }
+#endif
+        LOG_INF("zw3021: enroll started, id=%u times=%u", req->id, cfg->enroll_times);
+        ret = zw3021_auto_enroll(cfg->uart_dev, req->id, cfg->enroll_times, cfg->enroll_timeout_ms);
+        if (ret == 0) {
+            LOG_INF("zw3021: enroll stored id=%u", req->id);
+        }
+        return ret;
+    case ZW3021_REQ_DELETE:
+    case ZW3021_REQ_DELETE_BOTH:
+        ret = zw3021_delete_char(cfg->uart_dev, req->id, 1);
+        if (ret == 0) {
+            LOG_INF("zw3021: deleted id=%u", req->id);
+#if IS_ENABLED(CONFIG_ZW3021_STORAGE)
+            if (req->type == ZW3021_REQ_DELETE_BOTH) {
+                ret = zw3021_storage_delete(req->id);
+                req->storage_error = ret != 0;
+            }
+#endif
+        }
+        return ret;
+    case ZW3021_REQ_CLEAR:
+        return zw3021_empty_database(cfg->uart_dev);
+    case ZW3021_REQ_READ_ENROLLED: {
+        uint8_t bitmap[ZW3021_INDEX_TABLE_LEN];
+        ret = zw3021_read_index_table(cfg->uart_dev, 0, bitmap);
+        if (ret == 0) {
+            k_spinlock_key_t key = k_spin_lock(&state_lock);
+            memcpy(zw3021_enrolled_bitmap, bitmap, sizeof(bitmap));
+            zw3021_enrolled_bitmap_valid = true;
+            k_spin_unlock(&state_lock, key);
+        }
+        return ret;
+    }
+    }
+    return -EINVAL;
 }
 
-static int zw3021_queue_request(enum zw3021_request_type type, uint16_t id) {
-    if (!atomic_cas(&zw3021_request_busy, 0, 1)) {
+int zw3021_submit(enum zw3021_request_type type, uint16_t id, uint32_t *sequence) {
+    if (id >= ZW3021_INDEX_TABLE_LEN * 8) {
+        return -EINVAL;
+    }
+    if (!zw3021_dev) {
+        return -ENODEV;
+    }
+    k_spinlock_key_t key = k_spin_lock(&state_lock);
+    if (status.busy || editing_output) {
+        k_spin_unlock(&state_lock, key);
         LOG_WRN("zw3021: busy, dropping request (type=%d)", type);
         return -EBUSY;
     }
-
-    /* Safe to write without further locking: the cas above made this the
-     * only in-flight request, and the worker only reads these fields after
-     * taking the semaphore given below. */
-    zw3021_pending_request.type = type;
-    zw3021_pending_request.id = id;
+    status = (struct zw3021_status){
+        .sequence = status.sequence == UINT32_MAX ? 1 : status.sequence + 1,
+        .type = type,
+        .id = id,
+        .busy = true,
+    };
+    zw3021_enrolled_bitmap_valid = false;
+    if (sequence) {
+        *sequence = status.sequence;
+    }
+    k_spin_unlock(&state_lock, key);
     k_sem_give(&zw3021_request_sem);
     return 0;
 }
 
-int zw3021_request_enroll(uint16_t id) { return zw3021_queue_request(ZW3021_REQ_ENROLL, id); }
+int zw3021_request_enroll(uint16_t id) { return zw3021_submit(ZW3021_REQ_ENROLL, id, NULL); }
 
-int zw3021_request_delete(uint16_t id) { return zw3021_queue_request(ZW3021_REQ_DELETE, id); }
+int zw3021_request_delete(uint16_t id) { return zw3021_submit(ZW3021_REQ_DELETE, id, NULL); }
 
-int zw3021_request_clear(void) { return zw3021_queue_request(ZW3021_REQ_CLEAR, 0); }
+int zw3021_request_clear(void) { return zw3021_submit(ZW3021_REQ_CLEAR, 0, NULL); }
 
-int zw3021_request_read_enrolled(void) { return zw3021_queue_request(ZW3021_REQ_READ_ENROLLED, 0); }
+int zw3021_request_read_enrolled(void) { return zw3021_submit(ZW3021_REQ_READ_ENROLLED, 0, NULL); }
 
-bool zw3021_is_busy(void) { return atomic_get(&zw3021_request_busy) != 0; }
+struct zw3021_status zw3021_get_status(void) {
+    k_spinlock_key_t key = k_spin_lock(&state_lock);
+    struct zw3021_status snapshot = status;
+    k_spin_unlock(&state_lock, key);
+    return snapshot;
+}
+
+bool zw3021_is_busy(void) { return zw3021_get_status().busy; }
 
 int zw3021_get_enrolled(uint16_t id, bool *has_template) {
-    if (!zw3021_enrolled_bitmap_valid) {
-        return -EAGAIN;
-    }
     if (id >= ZW3021_INDEX_TABLE_LEN * 8) {
         return -EINVAL;
     }
-    *has_template = (zw3021_enrolled_bitmap[id / 8] >> (id % 8)) & 1;
-    return 0;
+    k_spinlock_key_t key = k_spin_lock(&state_lock);
+    bool valid = zw3021_enrolled_bitmap_valid;
+    *has_template = valid && ((zw3021_enrolled_bitmap[id / 8] >> (id % 8)) & 1);
+    k_spin_unlock(&state_lock, key);
+    return valid ? 0 : -EAGAIN;
 }
 
 static void zw3021_thread_fn(void *p1, void *p2, void *p3) {
@@ -804,15 +827,19 @@ static void zw3021_thread_fn(void *p1, void *p2, void *p3) {
 
         if (events[1].state == K_POLL_STATE_SEM_AVAILABLE) {
             k_sem_take(&zw3021_request_sem, K_NO_WAIT);
-            struct zw3021_request req = zw3021_pending_request;
-            if (zw3021_dev != NULL) {
-                /* Clears zw3021_request_busy itself, before its re-arm
-                 * wait. Not cleared again here: a new request may already
-                 * have claimed the slot by the time this returns. */
-                zw3021_handle_request_event(zw3021_dev, &req);
-            } else {
-                atomic_clear(&zw3021_request_busy);
+            struct zw3021_status req = zw3021_get_status();
+            int ret = zw3021_run_request(zw3021_dev->config, &req);
+            if (ret != 0 && req.type == ZW3021_REQ_ENROLL) {
+                LOG_WRN("zw3021: enroll failed: %d", ret);
+            } else if (ret != 0) {
+                LOG_WRN("zw3021: request %d id=%u failed: %d", req.type, req.id, ret);
             }
+            k_spinlock_key_t key = k_spin_lock(&state_lock);
+            status.result = ret;
+            status.storage_error = req.storage_error;
+            status.busy = false;
+            k_spin_unlock(&state_lock, key);
+            zw3021_power_off_and_rearm(zw3021_dev->config);
         }
 
         events[0].state = K_POLL_STATE_NOT_READY;
@@ -887,8 +914,6 @@ static int zw3021_init(const struct device *dev) {
         return ret;
     }
 
-    zw3021_dev = dev;
-
 #if IS_ENABLED(CONFIG_ZW3021_STORAGE)
     ret = zw3021_storage_init();
     if (ret != 0) {
@@ -897,6 +922,7 @@ static int zw3021_init(const struct device *dev) {
     }
 #endif
 
+    zw3021_dev = dev;
     LOG_INF("zw3021: initialized");
     return 0;
 }

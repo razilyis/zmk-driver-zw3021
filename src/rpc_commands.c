@@ -24,6 +24,8 @@
  * delete_template runs PS_DeleteChar on the sensor itself, permanently
  * removing the enrolled fingerprint at that ID -- irreversible, and
  * queued through the same busy/one-at-a-time mechanism as enroll_start.
+ * delete_output also removes the output after template deletion succeeds.
+ * enroll_start requires confirm_replace because enrollment revokes old output.
  *
  * WRITE-ONLY BY DESIGN: get_finger never returns the stored output
  * string, only whether one exists (data.has_value) and the "send enter"
@@ -43,6 +45,7 @@
 #include "zw3021_rpc_commands.h"
 #include "zw3021_storage.h"
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -182,13 +185,19 @@ static void rpc_send_error(int req_id, const char *message, zw3021_rpc_tx_fn tx)
 
 static void cmd_ping(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
     ARG_UNUSED(line);
-    rpc_send_ok(req_id, "{\"pong\":true}", tx);
+    rpc_send_ok(req_id, "{\"pong\":true,\"operations\":true}", tx);
 }
 
 static void cmd_get_status(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
     ARG_UNUSED(line);
-    char data[48];
-    snprintf(data, sizeof(data), "{\"busy\":%s}", zw3021_is_busy() ? "true" : "false");
+    struct zw3021_status state = zw3021_get_status();
+    char data[ZW3021_RPC_RESPONSE_MAX - 32];
+    snprintf(data, sizeof(data),
+             "{\"busy\":%s,\"sequence\":%u,\"finger_id\":%u,\"result\":%d,"
+             "\"stage\":%u,\"confirm\":%u,\"storage_error\":%s,\"timeout\":%s}",
+             state.busy ? "true" : "false", (unsigned int)state.sequence, state.id, state.result,
+             state.stage, state.confirm, state.storage_error ? "true" : "false",
+             state.result == -ETIMEDOUT ? "true" : "false");
     rpc_send_ok(req_id, data, tx);
 }
 
@@ -211,7 +220,7 @@ static void cmd_get_fingers(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
 
 static void cmd_get_finger(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
     int id = json_find_int(line, "finger_id", -1);
-    if (id <= 0) {
+    if (id <= 0 || id > 255) {
         rpc_send_error(req_id, "missing or invalid finger_id", tx);
         return;
     }
@@ -220,9 +229,13 @@ static void cmd_get_finger(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
      * WRITE-ONLY BY DESIGN note at the top of this file. The display name
      * is not a secret, so it's returned as-is (escaped for JSON safety). */
     char value[ZW3021_STORAGE_MAX_LEN + 1];
-    bool has_value = zw3021_storage_get((uint16_t)id, value, sizeof(value)) == 0;
+    int ret = zw3021_storage_get((uint16_t)id, value, sizeof(value));
+    bool has_value = ret == 0;
     bool send_enter = false;
-    zw3021_storage_get_enter((uint16_t)id, &send_enter);
+    if ((ret < 0 && ret != -ENOENT) || zw3021_storage_get_enter((uint16_t)id, &send_enter)) {
+        rpc_send_error(req_id, "storage read failed", tx);
+        return;
+    }
     char name[ZW3021_STORAGE_NAME_MAX_LEN + 1] = "";
     zw3021_storage_get_name((uint16_t)id, name, sizeof(name));
     char name_esc[ZW3021_STORAGE_NAME_MAX_LEN * 2 + 1];
@@ -238,7 +251,7 @@ static void cmd_set_finger_name(const char *line, int req_id, zw3021_rpc_tx_fn t
     int id = json_find_int(line, "finger_id", -1);
     char name[ZW3021_STORAGE_NAME_MAX_LEN + 1];
 
-    if (id <= 0) {
+    if (id <= 0 || id > 255) {
         rpc_send_error(req_id, "missing or invalid finger_id", tx);
         return;
     }
@@ -264,7 +277,7 @@ static void cmd_set_finger_name(const char *line, int req_id, zw3021_rpc_tx_fn t
 
 static void cmd_set_finger_enter(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
     int id = json_find_int(line, "finger_id", -1);
-    if (id <= 0) {
+    if (id <= 0 || id > 255) {
         rpc_send_error(req_id, "missing or invalid finger_id", tx);
         return;
     }
@@ -282,7 +295,7 @@ static void cmd_update_finger(const char *line, int req_id, zw3021_rpc_tx_fn tx)
     int id = json_find_int(line, "finger_id", -1);
     char value[ZW3021_STORAGE_MAX_LEN + 1];
 
-    if (id <= 0) {
+    if (id <= 0 || id > 255) {
         rpc_send_error(req_id, "missing or invalid finger_id", tx);
         return;
     }
@@ -298,6 +311,11 @@ static void cmd_update_finger(const char *line, int req_id, zw3021_rpc_tx_fn tx)
         return;
     }
 
+    if (value[strspn(value, "0123456789abcdefghijklmnopqrstuvwxyz"
+                           "ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()-_=+.,")] != '\0') {
+        rpc_send_error(req_id, "unsupported output character", tx);
+        return;
+    }
     int ret = zw3021_storage_set((uint16_t)id, value);
     if (ret != 0) {
         rpc_send_error(req_id, "storage write failed", tx);
@@ -308,37 +326,46 @@ static void cmd_update_finger(const char *line, int req_id, zw3021_rpc_tx_fn tx)
 
 static void cmd_delete_finger(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
     int id = json_find_int(line, "finger_id", -1);
-    if (id <= 0) {
+    if (id <= 0 || id > 255) {
         rpc_send_error(req_id, "missing or invalid finger_id", tx);
         return;
     }
 
     /* Also clears id's "send enter" flag (zw3021_storage_delete). */
-    zw3021_storage_delete((uint16_t)id);
-    rpc_send_ok(req_id, NULL, tx);
-}
-
-static void cmd_refresh_enroll_map(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
-    ARG_UNUSED(line);
-    int ret = zw3021_request_read_enrolled();
-    if (ret != 0) {
-        rpc_send_error(req_id, "busy", tx);
+    if (zw3021_storage_delete((uint16_t)id) != 0) {
+        rpc_send_error(req_id, "storage delete failed", tx);
         return;
     }
     rpc_send_ok(req_id, NULL, tx);
 }
 
+static void submit_request(enum zw3021_request_type type, uint16_t id, int req_id,
+                           zw3021_rpc_tx_fn tx) {
+    uint32_t sequence;
+    int ret = zw3021_submit(type, id, &sequence);
+    if (ret != 0) {
+        rpc_send_error(req_id, ret == -EBUSY ? "busy" : "sensor unavailable", tx);
+        return;
+    }
+    char data[32];
+    snprintf(data, sizeof(data), "{\"sequence\":%u}", (unsigned int)sequence);
+    rpc_send_ok(req_id, data, tx);
+}
+
+static void cmd_refresh_enroll_map(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
+    ARG_UNUSED(line);
+    submit_request(ZW3021_REQ_READ_ENROLLED, 0, req_id, tx);
+}
+
 static void cmd_get_enrolled(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
     int id = json_find_int(line, "finger_id", -1);
-    if (id <= 0) {
+    if (id <= 0 || id > 255) {
         rpc_send_error(req_id, "missing or invalid finger_id", tx);
         return;
     }
 
     bool has_template = false;
-    /* -EAGAIN (no refresh_enroll_map has completed yet since boot) still
-     * reports valid:false rather than an RPC error -- this is a normal,
-     * expected state right after connecting. */
+    /* A refresh must have succeeded since the last template operation. */
     bool valid = zw3021_get_enrolled((uint16_t)id, &has_template) == 0;
 
     char data[ZW3021_RPC_RESPONSE_MAX - 32];
@@ -349,47 +376,32 @@ static void cmd_get_enrolled(const char *line, int req_id, zw3021_rpc_tx_fn tx) 
 
 static void cmd_delete_template(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
     int id = json_find_int(line, "finger_id", -1);
-    if (id <= 0) {
+    if (id <= 0 || id > 255) {
         rpc_send_error(req_id, "missing or invalid finger_id", tx);
         return;
     }
 
-    /* PS_DeleteChar on the sensor itself -- distinct from delete_finger,
-     * which only clears the NVS output string/enter flag. Queued the
-     * same way as enroll_start; poll get_status until not busy. */
-    int ret = zw3021_request_delete((uint16_t)id);
-    if (ret != 0) {
-        rpc_send_error(req_id, "busy", tx);
-        return;
-    }
-    rpc_send_ok(req_id, NULL, tx);
+    bool both = json_find_bool(line, "delete_output", false);
+    submit_request(both ? ZW3021_REQ_DELETE_BOTH : ZW3021_REQ_DELETE, id, req_id, tx);
 }
 
 static void cmd_enroll_start(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
     int id = json_find_int(line, "finger_id", -1);
-    if (id <= 0) {
+    if (id <= 0 || id > 255) {
         rpc_send_error(req_id, "missing or invalid finger_id", tx);
         return;
     }
-
-    int ret = zw3021_request_enroll((uint16_t)id);
-    if (ret != 0) {
-        rpc_send_error(req_id, "busy", tx);
+    if (!json_find_bool(line, "confirm_replace", false)) {
+        rpc_send_error(req_id, "confirm_replace required", tx);
         return;
     }
-    rpc_send_ok(req_id, NULL, tx);
-}
-
-static void cmd_enroll_status(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
-    ARG_UNUSED(line);
-    char data[48];
-    snprintf(data, sizeof(data), "{\"busy\":%s}", zw3021_is_busy() ? "true" : "false");
-    rpc_send_ok(req_id, data, tx);
+    submit_request(ZW3021_REQ_ENROLL, id, req_id, tx);
 }
 
 struct rpc_command {
     const char *name;
     void (*handler)(const char *line, int req_id, zw3021_rpc_tx_fn tx);
+    bool edits_output;
 };
 
 static const struct rpc_command rpc_commands[] = {
@@ -397,13 +409,13 @@ static const struct rpc_command rpc_commands[] = {
     {"get_status", cmd_get_status},
     {"get_fingers", cmd_get_fingers},
     {"get_finger", cmd_get_finger},
-    {"update_finger", cmd_update_finger},
-    {"delete_finger", cmd_delete_finger},
-    {"set_finger_enter", cmd_set_finger_enter},
+    {"update_finger", cmd_update_finger, true},
+    {"delete_finger", cmd_delete_finger, true},
+    {"set_finger_enter", cmd_set_finger_enter, true},
     {"set_finger_name", cmd_set_finger_name},
     {"delete_template", cmd_delete_template},
     {"enroll_start", cmd_enroll_start},
-    {"enroll_status", cmd_enroll_status},
+    {"enroll_status", cmd_get_status},
     {"refresh_enroll_map", cmd_refresh_enroll_map},
     {"get_enrolled", cmd_get_enrolled},
 };
@@ -423,7 +435,14 @@ void zw3021_rpc_process_line(const char *line, zw3021_rpc_tx_fn tx) {
 
     for (size_t i = 0; i < ARRAY_SIZE(rpc_commands); i++) {
         if (strcmp(cmd, rpc_commands[i].name) == 0) {
+            if (rpc_commands[i].edits_output && !zw3021_begin_edit()) {
+                rpc_send_error(req_id, "busy", tx);
+                return;
+            }
             rpc_commands[i].handler(line, req_id, tx);
+            if (rpc_commands[i].edits_output) {
+                zw3021_end_edit();
+            }
             return;
         }
     }
