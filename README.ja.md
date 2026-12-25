@@ -8,6 +8,8 @@ HLK-ZW3021指紋センサー用のZMK外部モジュールドライバ。
 
 ## ステータス
 
+Torabo-chanではBLE RPCに加えて `CONFIG_ZW3021_BLE_RPC_ACTIVE_PROFILE=y` を指定します。暗号化されたアクティブHIDホストに要求と応答を限定し、HID接続間隔を維持します。このモードでは `ble_ready` は常にtrueです。旧専用パッチの適用は不要です。
+
 Phase 1（自動照合）、Phase 3（登録/削除/消去）、Phase 2（照合成功時の
 指紋IDごとのキー入力出力）、Phase 4（Web Serial / Web Bluetoothブラウザ
 UI、`docs/index.html`）を実装済み:

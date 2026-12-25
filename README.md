@@ -8,6 +8,8 @@ ZMK external module driver for the HLK-ZW3021 fingerprint sensor.
 
 ## Status
 
+For Torabo-chan, enable `CONFIG_ZW3021_BLE_RPC_ACTIVE_PROFILE=y` with BLE RPC. Only the encrypted active HID host can send requests and receive replies. This mode preserves HID latency and reports `ble_ready` immediately. Do not apply the old Torabo BLE patch.
+
 Phase 1 (auto-identify), Phase 3 (enroll/delete/clear), Phase 2
 (per-fingerprint-ID keystroke output on match), and Phase 4 (Web Serial /
 Web Bluetooth browser UI, `docs/index.html`) are implemented:

@@ -68,4 +68,11 @@ config ZW3021_BLE_RPC
       2 in the board's .conf (one for the existing split link, one for
       this connection); this option only selects BT_EXT_ADV itself.
 
+config ZW3021_BLE_RPC_ACTIVE_PROFILE
+    bool "Share the active ZMK HID profile with Web Bluetooth"
+    depends on ZW3021_BLE_RPC && ZMK_BLE && (!ZMK_SPLIT || ZMK_SPLIT_ROLE_CENTRAL)
+    help
+      Accept RPC only from the encrypted active HID host. Keep the HID
+      connection interval and advertise the RPC service separately.
+
 endif # ZW3021

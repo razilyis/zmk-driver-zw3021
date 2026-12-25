@@ -36,7 +36,9 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/settings/settings.h>
-#include <zephyr/sys/atomic.h>
+#if defined(CONFIG_ZW3021_BLE_RPC_ACTIVE_PROFILE)
+#include <zmk/ble.h>
+#endif
 #include <zephyr/sys/ring_buffer.h>
 
 LOG_MODULE_REGISTER(zw3021_ble_rpc, CONFIG_ZMK_LOG_LEVEL);
@@ -84,7 +86,18 @@ RING_BUF_DECLARE(tx_ring_buf, ZW3021_BLE_TX_RINGBUF_LEN);
 static struct k_spinlock tx_state_lock;
 static uint32_t tx_connection_generation;
 static struct k_work_q zw3021_ble_tx_wq;
-static atomic_t ble_rpc_conn_params_ready;
+#if defined(CONFIG_ZW3021_BLE_RPC_ACTIVE_PROFILE)
+/* The advertising connection need not be the host that writes the RPC. */
+static struct bt_conn *adv_peer;
+
+static bool active_peer(struct bt_conn *conn) {
+    return !zmk_ble_active_profile_is_open() &&
+           bt_addr_le_cmp(bt_conn_get_dst(conn), zmk_ble_active_profile_addr()) == 0 &&
+           bt_conn_get_security(conn) >= BT_SECURITY_L2;
+}
+#else
+static bool ble_rpc_conn_params_ready;
+#endif
 
 /* Only touched by tx_work_handler, which runs exclusively on the dedicated
  * tx work queue below -- effectively single-threaded. */
@@ -143,6 +156,12 @@ static void tx_work_handler(struct k_work *work) {
         int attempts = 5;
         int err;
         do {
+#if defined(CONFIG_ZW3021_BLE_RPC_ACTIVE_PROFILE)
+            if (!active_peer(conn)) {
+                err = -ENOTCONN;
+                break;
+            }
+#endif
             err = bt_gatt_notify_cb(conn, &params);
             if (err == 0 || err == -ENOTCONN) {
                 break;
@@ -279,7 +298,24 @@ static void feed_byte(uint8_t b) {
 
 static ssize_t on_request_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                                  const void *buf, uint16_t len, uint16_t offset, uint8_t flags) {
+#if defined(CONFIG_ZW3021_BLE_RPC_ACTIVE_PROFILE)
+    if (!active_peer(conn)) {
+        return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
+    }
+    k_spinlock_key_t key = k_spin_lock(&tx_state_lock);
+    if (ble_rpc_conn && ble_rpc_conn != conn) {
+        k_spin_unlock(&tx_state_lock, key);
+        return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
+    }
+    if (!ble_rpc_conn) {
+        ble_rpc_conn = bt_conn_ref(conn);
+        tx_connection_generation++;
+        ring_buf_reset(&tx_ring_buf);
+    }
+    k_spin_unlock(&tx_state_lock, key);
+#else
     ARG_UNUSED(conn);
+#endif
     ARG_UNUSED(attr);
     ARG_UNUSED(offset);
     ARG_UNUSED(flags);
@@ -355,6 +391,14 @@ static void schedule_advertising_start(uint32_t delay_ms) {
     k_work_schedule(&start_adv_work, K_MSEC(delay_ms));
 }
 
+#if defined(CONFIG_ZW3021_BLE_RPC_ACTIVE_PROFILE)
+static void on_ext_adv_connected(struct bt_le_ext_adv *adv, struct bt_le_ext_adv_connected_info *info) {
+    ARG_UNUSED(adv);
+    k_spinlock_key_t key = k_spin_lock(&tx_state_lock);
+    adv_peer = info->conn;
+    k_spin_unlock(&tx_state_lock, key);
+}
+#else
 /* Default BLE connection parameters service a connection event every
  * 30-50ms with zero peripheral latency -- i.e. the radio needs
  * high-priority interrupt time roughly 20-30 times per second for the
@@ -393,7 +437,7 @@ static void on_ext_adv_connected(struct bt_le_ext_adv *adv, struct bt_le_ext_adv
     ble_rpc_conn = new_conn;
     tx_connection_generation++;
     ring_buf_reset(&tx_ring_buf);
-    atomic_clear(&ble_rpc_conn_params_ready);
+    ble_rpc_conn_params_ready = false;
     k_spin_unlock(&tx_state_lock, key);
     if (old_conn) {
         bt_conn_unref(old_conn);
@@ -409,6 +453,8 @@ static void on_ext_adv_connected(struct bt_le_ext_adv *adv, struct bt_le_ext_adv
     }
 }
 
+#endif
+
 static struct bt_le_ext_adv_cb ext_adv_cb = {
     .connected = on_ext_adv_connected,
 };
@@ -418,6 +464,14 @@ static void on_disconnected(struct bt_conn *conn, uint8_t reason) {
     struct bt_conn *old_conn = NULL;
 
     k_spinlock_key_t key = k_spin_lock(&tx_state_lock);
+#if defined(CONFIG_ZW3021_BLE_RPC_ACTIVE_PROFILE)
+    bool restart = conn == adv_peer;
+    if (restart) {
+        adv_peer = NULL;
+    }
+#else
+    bool restart = conn == ble_rpc_conn;
+#endif
     if (conn == ble_rpc_conn) {
         old_conn = ble_rpc_conn;
         ble_rpc_conn = NULL;
@@ -426,6 +480,9 @@ static void on_disconnected(struct bt_conn *conn, uint8_t reason) {
     }
     k_spin_unlock(&tx_state_lock, key);
 
+    if (restart) {
+        schedule_advertising_start(BLE_RPC_ADV_RETRY_INITIAL_DELAY_MS);
+    }
     if (!old_conn) {
         return;
     }
@@ -434,9 +491,9 @@ static void on_disconnected(struct bt_conn *conn, uint8_t reason) {
     rx_reset();
     rx_discard = false;
     k_msgq_purge(&zw3021_ble_rpc_msgq);
-    schedule_advertising_start(BLE_RPC_ADV_RETRY_INITIAL_DELAY_MS);
 }
 
+#if !defined(CONFIG_ZW3021_BLE_RPC_ACTIVE_PROFILE)
 /* bt_conn_le_param_update() above is just a request --
  * the central can ignore or partially honor it. Log what was actually
  * negotiated so real hardware testing can confirm whether the longer
@@ -446,8 +503,7 @@ static void on_le_param_updated(struct bt_conn *conn, uint16_t interval, uint16_
     k_spinlock_key_t key = k_spin_lock(&tx_state_lock);
     bool current = conn == ble_rpc_conn;
     if (current) {
-        atomic_set(&ble_rpc_conn_params_ready,
-                   interval >= BLE_RPC_CONN_INTERVAL_MIN && latency == BLE_RPC_CONN_LATENCY);
+        ble_rpc_conn_params_ready = interval >= BLE_RPC_CONN_INTERVAL_MIN && latency == BLE_RPC_CONN_LATENCY;
     }
     k_spin_unlock(&tx_state_lock, key);
     if (!current) {
@@ -457,16 +513,25 @@ static void on_le_param_updated(struct bt_conn *conn, uint16_t interval, uint16_
             interval, interval * 5 / 4, latency, timeout, timeout * 10);
 }
 
+#endif
+
 BT_CONN_CB_DEFINE(zw3021_ble_rpc_conn_cb) = {
     .disconnected = on_disconnected,
+#if !defined(CONFIG_ZW3021_BLE_RPC_ACTIVE_PROFILE)
     .le_param_updated = on_le_param_updated,
+#endif
 };
 
 bool zw3021_ble_rpc_sensor_ready(void) {
+#if defined(CONFIG_ZW3021_BLE_RPC_ACTIVE_PROFILE)
+    /* HID mode deliberately keeps the host's low-latency interval. */
+    return true;
+#else
     k_spinlock_key_t key = k_spin_lock(&tx_state_lock);
-    bool ready = ble_rpc_conn == NULL || atomic_get(&ble_rpc_conn_params_ready) != 0;
+    bool ready = ble_rpc_conn == NULL || ble_rpc_conn_params_ready;
     k_spin_unlock(&tx_state_lock, key);
     return ready;
+#endif
 }
 
 /* No device-name field here: FLAGS (3 bytes) + a 128-bit service UUID
