@@ -696,6 +696,7 @@
 
 <main>
   <div id="connectScreen">
+    <p id="disconnectReason" role="alert" hidden style="color: var(--err)"></p>
     <div class="hero-fp" aria-hidden="true">
       <svg viewBox="0 0 96 96">
         <g class="fp-rings">
@@ -980,12 +981,12 @@
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   function pendingCommand(client, reqId, cmd, resolve, reject) {
-    const entry = { resolve, reject, active: true };
+    const entry = { resolve, reject, active: true, reqId };
     client.pending.set(reqId, entry);
     entry.timeoutId = setTimeout(() => {
-      if (client.pending.get(reqId) !== entry) return;
+      if (client.pending.get(entry.reqId) !== entry) return;
       entry.active = false;
-      client.pending.delete(reqId);
+      client.pending.delete(entry.reqId);
       const message = cmd + " がタイムアウトしました。再接続して設定を確認してください。";
       reject(new Error(message));
       // An unresolved OS write may still complete. Never reuse its queue.
@@ -1035,6 +1036,7 @@
       for (const entry of this.pending.values()) {
         entry.active = false;
         clearTimeout(entry.timeoutId);
+        clearTimeout(entry.retryTimer);
         entry.reject(new Error("切断されました"));
       }
       this.pending.clear();
@@ -1047,12 +1049,27 @@
     }
 
     async _readLoop() {
-      const decoder = new TextDecoder();
+      let decoder = new TextDecoder();
+      let recovered = false;
       try {
-        while (true) {
-          const { value, done } = await this.reader.read();
-          if (done) break;
-          this.rxBuffer += decoder.decode(value, { stream: true });
+        while (this.reader) {
+          let packet;
+          try {
+            packet = await this.reader.read();
+          } catch (e) {
+            // Web Serial replaces the readable stream after a nonfatal error.
+            if (recovered || !this.port?.readable || !this.reader) throw e;
+            this.reader.releaseLock();
+            this.reader = this.port.readable.getReader();
+            this.rxBuffer = "";
+            decoder = new TextDecoder();
+            recovered = true;
+            this.onLog("err", "USB読み取りを再開しました（" + e.name + "）");
+            continue;
+          }
+          if (packet.done) break;
+          recovered = false;
+          this.rxBuffer += decoder.decode(packet.value, { stream: true });
           let idx;
           while ((idx = this.rxBuffer.indexOf("\n")) >= 0) {
             const line = this.rxBuffer.slice(0, idx).replace(/\r$/, "");
@@ -1061,9 +1078,10 @@
           }
         }
       } catch (e) {
-        this.onLog("err", "読み取りエラー: " + e.message);
+        this.onDisconnect("USB読み取りエラー（" + e.name + "）。再接続してください。");
+        return;
       }
-      this.onDisconnect();
+      this.onDisconnect("USBの読み取りが終了しました。再接続してください。");
     }
 
     _handleLine(line) {
@@ -1088,6 +1106,7 @@
       entry.active = false;
       this.pending.delete(msg.req_id);
       clearTimeout(entry.timeoutId);
+      clearTimeout(entry.retryTimer);
       if (msg.ok) entry.resolve(msg.data || {});
       else entry.reject(new Error(msg.message || "不明なエラー"));
     }
@@ -1104,14 +1123,29 @@
         if (cmd !== "get_status") {
           this.onLog("tx", JSON.stringify({ cmd, req_id: reqId, finger_id: payload.finger_id }));
         }
-        const bytes = new TextEncoder().encode(line + "\n");
-        this.writer.write(bytes).catch((e) => {
-          if (!entry.active) return;
-          entry.active = false;
-          clearTimeout(entry.timeoutId);
-          this.pending.delete(reqId);
-          reject(e);
-        });
+        const write = async (request, retry) => {
+          try {
+            await this.writer.write(new TextEncoder().encode(request + "\n"));
+            if (!entry.active || !retry) return;
+            // Only retry status after a completed write. Keep the original
+            // deadline and ignore delayed replies to the first request.
+            entry.retryTimer = setTimeout(() => {
+              if (!entry.active || this.pending.get(reqId) !== entry || !this.writer) return;
+              this.pending.delete(reqId);
+              entry.reqId = this.nextReqId++;
+              this.pending.set(entry.reqId, entry);
+              this.onLog("err", "USBの状態確認を再試行します");
+              write(JSON.stringify({ ...payload, req_id: entry.reqId }), false);
+            }, 2000);
+          } catch (e) {
+            if (!entry.active) return;
+            entry.active = false;
+            clearTimeout(entry.timeoutId);
+            this.pending.delete(entry.reqId);
+            reject(e);
+          }
+        };
+        write(line, cmd === "get_status");
       });
     }
   }
@@ -1477,10 +1511,12 @@
     instance.onDisconnect = (message) => {
       if (rpc !== instance) return;
       disconnect(instance);
-      showToast(message || "デバイスが切断されました", true);
+      el("disconnectReason").textContent = message || "デバイスが切断されました";
+      el("disconnectReason").hidden = false;
     };
     try {
       await instance.connect();
+      el("disconnectReason").hidden = true;
       rpc = instance;
       instance.onLog = logLine;
       setConnected(true);
