@@ -333,7 +333,7 @@ Enrollment, template deletion and refresh return a `sequence`. Poll
 an error. Check `timeout`, `storage_error`, and enrollment `stage` and
 `confirm` for details. If the sequence changes, the result is unknown.
 If combined deletion reports a storage error, retry `delete_finger`.
-The worker waits up to three seconds for INT to go low before resuming
+The worker waits up to 500 ms for INT to go low before resuming
 management requests. A new rising edge triggers the next identification.
 
 **`get_finger` is deliberately write-only for the actual string.** This
@@ -445,10 +445,11 @@ per-finger "send enter" flag, and trigger enrollment with an animated
 modal -- all from a Chrome or Edge tab, no software install required.
 
 Behavior notes:
-- Over Bluetooth, the page defers its initial slot fetch (as well as the
-  enroll / delete-template buttons) until firmware reports that the actual
-  negotiated connection interval is UART-safe. This replaces the old fixed
-  ~6-second countdown.
+- Torabo-chan uses the encrypted active HID profile. Switching profiles releases the old RPC session even if its HID link stays connected. Connect from the newly selected host. Pending requests and replies from the previous session are discarded. Operations already started on the sensor may finish.
+- HID sharing has no fixed delay. Standalone BLE waits for `ble_ready`; only older firmware without this field uses a six-second fallback.
+- Each RPC has a 20-second deadline including the write queue, transfer and reply. On timeout reconnect and verify device state before retrying. A timed-out write may already have reached the device.
+- Save writes changed fields in order (output, Enter, name). The first failure stops later writes and triggers a reread while connected. Earlier writes remain in place. If storage cannot be read, the affected slot shows unknown and output edits and enrollment are disabled until a successful refresh.
+- On a device that owns the ZMK endpoint, a detected USB/BLE endpoint or BLE profile change during identification or typing stops subsequent characters and Enter. Pressed keys are released. Reports already queued cannot be recalled. A split peripheral cannot observe the central’s endpoint. Keep the destination and focused window stable until typing ends.
 - GATT writes start with large (180-byte) chunks and automatically fall
   back to 20-byte chunks if the stack rejects them (Web Bluetooth doesn't
   expose the ATT MTU), keeping command round trips short on the

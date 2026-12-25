@@ -971,20 +971,28 @@
   const VALUE_MAX_CHARS = 31;
   const NAME_MAX_BYTES = 47;
   const VALUE_ALLOWED_RE = /^[0-9A-Za-z!@#$%^&*()\-_=+.,]*$/;
-  // Was 10000ms; bumped after real hardware logs showed legitimate
-  // (non-overlapping, successfully-processed) BLE round trips taking up
-  // to ~12s on this standalone RPC connection's slow (UART-safe)
-  // interval, occasionally exceeding 10s and reporting a false failure
-  // for a command that had actually already succeeded on the firmware
-  // side. Harmless for the USB serial transport too, which is always
-  // fast in practice -- this only changes how long a genuine failure
-  // takes to surface.
+  // One deadline covers queueing, writing and waiting for a reply.
   const COMMAND_TIMEOUT_MS = 20000;
   const ENROLL_MAP_WAIT_MS = 300;
   const REQUEST_WAIT_MS = 30000;
   const ENROLL_WAIT_MS = 100000;
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function pendingCommand(client, reqId, cmd, resolve, reject) {
+    const entry = { resolve, reject, active: true };
+    client.pending.set(reqId, entry);
+    entry.timeoutId = setTimeout(() => {
+      if (client.pending.get(reqId) !== entry) return;
+      entry.active = false;
+      client.pending.delete(reqId);
+      const message = cmd + " がタイムアウトしました。再接続して設定を確認してください。";
+      reject(new Error(message));
+      // An unresolved OS write may still complete. Never reuse its queue.
+      client.onDisconnect(message);
+    }, COMMAND_TIMEOUT_MS);
+    return entry;
+  }
 
   /* ---- Minimal serial RPC transport -------------------------------
    * Protocol (see zmk-driver-zw3021/src/serial_rpc.c):
@@ -1024,20 +1032,18 @@
     }
 
     async disconnect() {
-      try { await this.reader?.cancel(); } catch (e) {}
-      try { this.reader?.releaseLock(); } catch (e) {}
-      try { await this.writer?.close(); } catch (e) {}
-      try { this.writer?.releaseLock(); } catch (e) {}
-      try { await this.port?.close(); } catch (e) {}
-      this.port = null;
-      this.reader = null;
-      this.writer = null;
       for (const entry of this.pending.values()) {
         entry.active = false;
         clearTimeout(entry.timeoutId);
         entry.reject(new Error("切断されました"));
       }
       this.pending.clear();
+      const reader = this.reader, writer = this.writer, port = this.port;
+      this.port = this.reader = this.writer = null;
+      await Promise.allSettled([reader?.cancel(), writer?.abort()]);
+      try { reader?.releaseLock(); } catch (e) {}
+      try { writer?.releaseLock(); } catch (e) {}
+      try { await port?.close(); } catch (e) {}
     }
 
     async _readLoop() {
@@ -1093,21 +1099,13 @@
       const line = JSON.stringify(payload);
 
       return new Promise((resolve, reject) => {
-        const entry = { resolve, reject, timeoutId: null, active: true };
-        this.pending.set(reqId, entry);
+        const entry = pendingCommand(this, reqId, cmd, resolve, reject);
 
         if (cmd !== "get_status") {
           this.onLog("tx", JSON.stringify({ cmd, req_id: reqId, finger_id: payload.finger_id }));
         }
         const bytes = new TextEncoder().encode(line + "\n");
-        this.writer.write(bytes).then(() => {
-          if (!entry.active || this.pending.get(reqId) !== entry) return;
-          entry.timeoutId = setTimeout(() => {
-            entry.active = false;
-            this.pending.delete(reqId);
-            reject(new Error(cmd + " への応答がタイムアウトしました"));
-          }, COMMAND_TIMEOUT_MS);
-        }).catch((e) => {
+        this.writer.write(bytes).catch((e) => {
           if (!entry.active) return;
           entry.active = false;
           clearTimeout(entry.timeoutId);
@@ -1247,7 +1245,7 @@
       else entry.reject(new Error(msg.message || "不明なエラー"));
     }
 
-    async _writeOnce(chunk) {
+    async _writeOnce(chunk, isActive) {
       // Even serialized (queued) writes have been observed to throw
       // "GATT operation already in progress" on real hardware -- the
       // previous write's promise can resolve slightly before the OS/BLE
@@ -1255,6 +1253,7 @@
       // with a short backoff rather than failing the whole command.
       const maxAttempts = 4;
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (!isActive()) throw new DOMException("送信はキャンセルされました", "AbortError");
         try {
           await this.requestChar.writeValueWithResponse(chunk);
           return;
@@ -1275,7 +1274,7 @@
           if (!isActive()) throw new DOMException("送信はキャンセルされました", "AbortError");
           const chunk = bytes.slice(offset, offset + this._chunkSize);
           try {
-            await this._writeOnce(chunk);
+            await this._writeOnce(chunk, isActive);
             offset += chunk.length;
           } catch (e) {
             if (this._chunkSize > BLE_WRITE_CHUNK_MIN) {
@@ -1305,8 +1304,7 @@
       const line = JSON.stringify(payload);
 
       return new Promise((resolve, reject) => {
-        const entry = { resolve, reject, timeoutId: null, active: true };
-        this.pending.set(reqId, entry);
+        const entry = pendingCommand(this, reqId, cmd, resolve, reject);
 
         if (cmd !== "get_status") {
           this.onLog("tx", JSON.stringify({ cmd, req_id: reqId, finger_id: payload.finger_id }));
@@ -1314,14 +1312,7 @@
         const bytes = new TextEncoder().encode(line + "\n");
         const isActive = () =>
           entry.active && this.pending.get(reqId) === entry && !!this.requestChar;
-        this._writeChunked(bytes, isActive).then(() => {
-          if (!isActive()) return;
-          entry.timeoutId = setTimeout(() => {
-            entry.active = false;
-            this.pending.delete(reqId);
-            reject(new Error(cmd + " への応答がタイムアウトしました"));
-          }, COMMAND_TIMEOUT_MS);
-        }).catch((e) => {
+        this._writeChunked(bytes, isActive).catch((e) => {
           if (!entry.active) return;
           entry.active = false;
           clearTimeout(entry.timeoutId);
@@ -1383,7 +1374,8 @@
     const locked = !rpc || actionPending || bleReadyPending;
     for (const id of ["slotSaveBtn", "slotDeleteBtn", "slotEnrollBtn", "slotDeleteTemplateBtn",
                       "slotDeleteBothBtn", "refreshFingersBtn"]) {
-      el(id).disabled = locked;
+      const needsOutput = ["slotSaveBtn", "slotDeleteBtn", "slotDeleteBothBtn", "slotEnrollBtn"].includes(id);
+      el(id).disabled = locked || (needsOutput && slotInfo.get(selectedSlot)?.hasValue === undefined);
     }
   }
 
@@ -1482,10 +1474,10 @@
 
   async function connectWith(instance) {
     el("connectUsbBtn").disabled = el("connectBleBtn").disabled = true;
-    instance.onDisconnect = () => {
+    instance.onDisconnect = (message) => {
       if (rpc !== instance) return;
       disconnect(instance);
-      showToast("デバイスが切断されました", true);
+      showToast(message || "デバイスが切断されました", true);
     };
     try {
       await instance.connect();
@@ -1762,7 +1754,7 @@
       }
       return;
     } catch (e) {
-      // Older firmware: preserve the per-slot fallback.
+      // Per-slot reads isolate storage failures and support older firmware.
     }
     for (const id of SLOT_IDS) {
       if (rpc !== client) return;
@@ -1780,6 +1772,7 @@
     selectedSlot = id;
     for (const otherId of SLOT_IDS) renderSlotStatus(otherId);
     showSlotDetail(id);
+    updateActions();
   }
 
   // What the name/enter fields were last set to by us (showSlotDetail or a
@@ -1856,7 +1849,7 @@
     }
 
     await runAction(async client => {
-      const failures = [];
+      let failure = "";
       const fields = [];
       if (value) fields.push(["update_finger", { value }, "文字列"]);
       if (enter !== prevInfo.enter) fields.push(["set_finger_enter", { enter }, "Enter設定"]);
@@ -1872,14 +1865,19 @@
             clearValue();
           }
         } catch (e) {
-          failures.push(label + ": " + e.message);
+          failure = label + "を保存できませんでした（" + e.message + "）。以降の保存を中止しました。";
+          break;
         }
       }
       if (rpc !== client) return;
       if (slotDetailBaseline === originalDetail) slotDetailBaseline = { id, name, enter };
-      showToast(failures.length ? failures.join(" / ") : "指" + id + "を保存しました", !!failures.length);
+
       const previous = slotInfo.get(id);
       await readSlot(client, id, previous?.templateValid);
+      if (rpc !== client) return;
+      const unknown = slotInfo.get(id)?.hasValue === undefined;
+      showToast(failure || (unknown ? "保存後の状態を確認できません。一覧を更新してください。" :
+        "指" + id + "を保存しました"), !!failure || unknown);
     });
   });
 

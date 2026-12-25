@@ -38,6 +38,7 @@
 #include <zephyr/settings/settings.h>
 #if defined(CONFIG_ZW3021_BLE_RPC_ACTIVE_PROFILE)
 #include <zmk/ble.h>
+#include <zmk/events/ble_active_profile_changed.h>
 #endif
 #include <zephyr/sys/ring_buffer.h>
 
@@ -65,7 +66,12 @@ LOG_MODULE_REGISTER(zw3021_ble_rpc, CONFIG_ZMK_LOG_LEVEL);
  * apart. */
 #define ZW3021_BLE_RX_STALE_MS 5000
 
-static char rx_line[ZW3021_BLE_LINE_MAX];
+struct rpc_request {
+    uint32_t generation;
+    char line[ZW3021_BLE_LINE_MAX];
+};
+/* Only ATT RX touches incoming. Only the RPC worker touches processing. */
+static struct rpc_request incoming, processing;
 static uint16_t rx_pos;
 static int rx_brace_depth;
 static bool rx_in_string;
@@ -77,7 +83,7 @@ static int64_t rx_last_byte_time;
  * small queue -- not a single shared buffer + semaphore, which a second
  * request completing before the thread had consumed the first could
  * silently overwrite. */
-K_MSGQ_DEFINE(zw3021_ble_rpc_msgq, ZW3021_BLE_LINE_MAX, 2, 4);
+K_MSGQ_DEFINE(zw3021_ble_rpc_msgq, sizeof(struct rpc_request), 2, 4);
 
 static struct bt_conn *ble_rpc_conn;
 static struct bt_le_ext_adv *ble_rpc_adv;
@@ -157,7 +163,10 @@ static void tx_work_handler(struct k_work *work) {
         int err;
         do {
 #if defined(CONFIG_ZW3021_BLE_RPC_ACTIVE_PROFILE)
-            if (!active_peer(conn)) {
+            key = k_spin_lock(&tx_state_lock);
+            current_connection = ble_rpc_conn == conn && generation == tx_connection_generation;
+            k_spin_unlock(&tx_state_lock, key);
+            if (!current_connection || !active_peer(conn)) {
                 err = -ENOTCONN;
                 break;
             }
@@ -206,14 +215,14 @@ static K_WORK_DELAYABLE_DEFINE(tx_work, tx_work_handler);
  * work queue that ZMK itself and Zephyr's BT host run deferred work on. */
 static K_THREAD_STACK_DEFINE(zw3021_ble_tx_wq_stack, 1024);
 
-static void ble_rpc_transmit(const char *data, size_t len) {
+static void transmit(uint32_t generation, const char *data, size_t len) {
     /* All-or-nothing put, serialized across the two producer contexts (the
      * RPC processing thread, and framing errors sent from BT RX context):
      * a partial or interleaved put would corrupt the newline framing of
      * every response after it, while dropping a whole line only times out
      * the one command it belonged to. */
     k_spinlock_key_t key = k_spin_lock(&tx_state_lock);
-    bool connected = ble_rpc_conn != NULL;
+    bool connected = ble_rpc_conn != NULL && generation == tx_connection_generation;
     bool fits = connected && ring_buf_space_get(&tx_ring_buf) >= len;
     if (fits) {
         ring_buf_put(&tx_ring_buf, (const uint8_t *)data, len);
@@ -227,6 +236,14 @@ static void ble_rpc_transmit(const char *data, size_t len) {
         return;
     }
     k_work_reschedule_for_queue(&zw3021_ble_tx_wq, &tx_work, K_NO_WAIT);
+}
+
+static void send_reply(const char *data, size_t len) {
+    transmit(processing.generation, data, len);
+}
+
+static void send_framing_error(const char *data, size_t len) {
+    transmit(incoming.generation, data, len);
 }
 
 static void rx_reset(void) {
@@ -264,14 +281,14 @@ static void feed_byte(uint8_t b) {
         return;
     }
 
-    if (rx_pos >= sizeof(rx_line) - 1) {
+    if (rx_pos >= sizeof(incoming.line) - 1) {
         rx_reset();
         rx_discard = true;
-        zw3021_rpc_send_framing_error("line too long", ble_rpc_transmit);
+        zw3021_rpc_send_framing_error("line too long", send_framing_error);
         return;
     }
 
-    rx_line[rx_pos++] = (char)b;
+    incoming.line[rx_pos++] = (char)b;
 
     if (rx_escape_next) {
         rx_escape_next = false;
@@ -284,12 +301,12 @@ static void feed_byte(uint8_t b) {
     } else if (!rx_in_string && b == '}' && rx_brace_depth > 0) {
         rx_brace_depth--;
         if (rx_brace_depth == 0) {
-            rx_line[rx_pos] = '\0';
+            incoming.line[rx_pos] = '\0';
             /* Hand off to the processing thread rather than blocking the
              * BT RX context (matches ZMK Studio's own rpc.c pattern). */
-            if (k_msgq_put(&zw3021_ble_rpc_msgq, rx_line, K_NO_WAIT) != 0) {
+            if (k_msgq_put(&zw3021_ble_rpc_msgq, &incoming, K_NO_WAIT) != 0) {
                 LOG_WRN("zw3021: BLE RPC request queue full, dropping request");
-                zw3021_rpc_send_framing_error("busy", ble_rpc_transmit);
+                zw3021_rpc_send_framing_error("busy", send_framing_error);
             }
             rx_pos = 0;
         }
@@ -302,20 +319,26 @@ static ssize_t on_request_write(struct bt_conn *conn, const struct bt_gatt_attr 
     if (!active_peer(conn)) {
         return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
     }
+#endif
     k_spinlock_key_t key = k_spin_lock(&tx_state_lock);
-    if (ble_rpc_conn && ble_rpc_conn != conn) {
-        k_spin_unlock(&tx_state_lock, key);
-        return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
-    }
-    if (!ble_rpc_conn) {
+#if defined(CONFIG_ZW3021_BLE_RPC_ACTIVE_PROFILE)
+    if (!ble_rpc_conn && bt_addr_le_cmp(bt_conn_get_dst(conn), zmk_ble_active_profile_addr()) == 0) {
         ble_rpc_conn = bt_conn_ref(conn);
         tx_connection_generation++;
         ring_buf_reset(&tx_ring_buf);
     }
-    k_spin_unlock(&tx_state_lock, key);
-#else
-    ARG_UNUSED(conn);
 #endif
+    if (ble_rpc_conn != conn) {
+        k_spin_unlock(&tx_state_lock, key);
+        return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
+    }
+    uint32_t generation = tx_connection_generation;
+    k_spin_unlock(&tx_state_lock, key);
+    if (incoming.generation != generation) {
+        rx_reset();
+        rx_discard = false;
+        incoming.generation = generation;
+    }
     ARG_UNUSED(attr);
     ARG_UNUSED(offset);
     ARG_UNUSED(flags);
@@ -347,12 +370,23 @@ static void rpc_processing_thread(void *p1, void *p2, void *p3) {
     ARG_UNUSED(p2);
     ARG_UNUSED(p3);
 
-    /* Single consumer thread; static keeps the line off its stack. */
-    static char line[ZW3021_BLE_LINE_MAX];
-
     for (;;) {
-        k_msgq_get(&zw3021_ble_rpc_msgq, line, K_FOREVER);
-        zw3021_rpc_process_line(line, ble_rpc_transmit);
+        k_msgq_get(&zw3021_ble_rpc_msgq, &processing, K_FOREVER);
+        k_spinlock_key_t key = k_spin_lock(&tx_state_lock);
+        struct bt_conn *peer = ble_rpc_conn && processing.generation == tx_connection_generation
+                                   ? bt_conn_ref(ble_rpc_conn) : NULL;
+        k_spin_unlock(&tx_state_lock, key);
+        if (!peer) {
+            continue;
+        }
+#if defined(CONFIG_ZW3021_BLE_RPC_ACTIVE_PROFILE)
+        if (!active_peer(peer)) {
+            bt_conn_unref(peer);
+            continue;
+        }
+#endif
+        zw3021_rpc_process_line(processing.line, send_reply);
+        bt_conn_unref(peer);
     }
 }
 
@@ -459,6 +493,30 @@ static struct bt_le_ext_adv_cb ext_adv_cb = {
     .connected = on_ext_adv_connected,
 };
 
+#if defined(CONFIG_ZW3021_BLE_RPC_ACTIVE_PROFILE)
+/* BT_SEL can leave the previous HID link connected. Release only its RPC
+ * ownership, not the physical link or advertising connection. */
+static int rpc_profile_changed(const zmk_event_t *event) {
+    ARG_UNUSED(event);
+    struct bt_conn *old = NULL;
+    k_spinlock_key_t key = k_spin_lock(&tx_state_lock);
+    if (ble_rpc_conn && (zmk_ble_active_profile_is_open() ||
+        bt_addr_le_cmp(bt_conn_get_dst(ble_rpc_conn), zmk_ble_active_profile_addr()) != 0)) {
+        old = ble_rpc_conn;
+        ble_rpc_conn = NULL;
+        tx_connection_generation++;
+        ring_buf_reset(&tx_ring_buf);
+    }
+    k_spin_unlock(&tx_state_lock, key);
+    if (old) {
+        bt_conn_unref(old);
+    }
+    return ZMK_EV_EVENT_BUBBLE;
+}
+ZMK_LISTENER(zw3021_rpc_profile, rpc_profile_changed);
+ZMK_SUBSCRIPTION(zw3021_rpc_profile, zmk_ble_active_profile_changed);
+#endif
+
 static void on_disconnected(struct bt_conn *conn, uint8_t reason) {
     ARG_UNUSED(reason);
     struct bt_conn *old_conn = NULL;
@@ -488,9 +546,7 @@ static void on_disconnected(struct bt_conn *conn, uint8_t reason) {
     }
     LOG_INF("zw3021: BLE RPC client disconnected");
     bt_conn_unref(old_conn);
-    rx_reset();
-    rx_discard = false;
-    k_msgq_purge(&zw3021_ble_rpc_msgq);
+    /* Stale queued requests are rejected by generation, including on reconnect. */
 }
 
 #if !defined(CONFIG_ZW3021_BLE_RPC_ACTIVE_PROFILE)

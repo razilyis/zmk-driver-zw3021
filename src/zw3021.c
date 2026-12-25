@@ -32,6 +32,15 @@
 #include <zmk/event_manager.h>
 #include <zmk/events/position_state_changed.h>
 #include <zmk/matrix.h>
+#if !IS_ENABLED(CONFIG_ZMK_SPLIT) || IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+#define ZW3021_LOCAL_ENDPOINT
+#include <zephyr/sys/atomic.h>
+#include <zmk/endpoints.h>
+#include <zmk/events/endpoint_changed.h>
+#if IS_ENABLED(CONFIG_ZMK_BLE)
+#include <zmk/events/ble_active_profile_changed.h>
+#endif
+#endif
 #endif
 
 LOG_MODULE_REGISTER(zw3021, CONFIG_ZMK_LOG_LEVEL);
@@ -608,69 +617,80 @@ static void zw3021_set_position(uint32_t position, bool pressed) {
     k_sleep(K_MSEC(ZW3021_KEYPRESS_GAP_MS));
 }
 
-static void zw3021_emit_position(uint32_t position) {
-    raise_zmk_position_state_changed((struct zmk_position_state_changed){
-        .source = ZMK_POSITION_STATE_CHANGE_SOURCE_LOCAL,
-        .state = true,
-        .position = position,
-        .timestamp = k_uptime_get(),
-    });
-    k_sleep(K_MSEC(ZW3021_KEYPRESS_GAP_MS));
+/* Only the sensor worker reads the snapshot. An epoch also catches a
+ * switch away and back during a key or the delay before Enter. */
+#ifdef ZW3021_LOCAL_ENDPOINT
+static atomic_t output_epoch;
+static atomic_val_t match_epoch;
+static struct zmk_endpoint_instance match_endpoint;
 
-    raise_zmk_position_state_changed((struct zmk_position_state_changed){
-        .source = ZMK_POSITION_STATE_CHANGE_SOURCE_LOCAL,
-        .state = false,
-        .position = position,
-        .timestamp = k_uptime_get(),
-    });
-    k_sleep(K_MSEC(ZW3021_KEYPRESS_GAP_MS));
+static int output_changed(const zmk_event_t *event) {
+    ARG_UNUSED(event);
+    atomic_inc(&output_epoch);
+    return ZMK_EV_EVENT_BUBBLE;
+}
+ZMK_LISTENER(zw3021_output, output_changed);
+ZMK_SUBSCRIPTION(zw3021_output, zmk_endpoint_changed);
+#if IS_ENABLED(CONFIG_ZMK_BLE)
+ZMK_SUBSCRIPTION(zw3021_output, zmk_ble_active_profile_changed);
+#endif
+#endif
+
+static bool output_current(void) {
+#ifdef ZW3021_LOCAL_ENDPOINT
+    if (!zmk_endpoint_instance_eq(match_endpoint, zmk_endpoints_selected())) {
+        return false;
+    }
+#if IS_ENABLED(CONFIG_ZMK_BLE)
+    if (match_endpoint.transport == ZMK_TRANSPORT_BLE &&
+        (match_endpoint.ble.profile_index != zmk_ble_active_profile_index() ||
+         !zmk_ble_active_profile_is_connected())) {
+        return false;
+    }
+#endif
+    return match_epoch == atomic_get(&output_epoch);
+#else
+    /* A split peripheral only sees its link to the central. */
+    return true;
+#endif
 }
 
-static void zw3021_emit_char(char c) {
-    int offset = zw3021_char_to_offset(c);
-    if (offset < 0) {
-        LOG_WRN("zw3021: output: unsupported character, skipping");
-        return;
+static bool emit_key(uint32_t offset, bool shifted) {
+    const uint32_t shift = ZW3021_OUTPUT_BASE_POSITION + ZW3021_OUTPUT_SHIFT_OFFSET;
+    const uint32_t key = ZW3021_OUTPUT_BASE_POSITION + offset;
+    if (!output_current()) {
+        return false;
     }
-
-    bool shifted = c >= 'A' && c <= 'Z';
-    uint32_t shift_position = ZW3021_OUTPUT_BASE_POSITION + ZW3021_OUTPUT_SHIFT_OFFSET;
-
     if (shifted) {
-        zw3021_set_position(shift_position, true);
+        zw3021_set_position(shift, true);
     }
-    zw3021_emit_position(ZW3021_OUTPUT_BASE_POSITION + offset);
+    /* Always balance a press, including when the endpoint changes mid-key. */
+    if (output_current()) {
+        zw3021_set_position(key, true);
+        zw3021_set_position(key, false);
+    }
     if (shifted) {
-        zw3021_set_position(shift_position, false);
+        zw3021_set_position(shift, false);
     }
-}
-
-static void zw3021_emit_enter(void) {
-    zw3021_emit_position(ZW3021_OUTPUT_BASE_POSITION + ZW3021_OUTPUT_ENTER_OFFSET);
-}
-
-static void zw3021_emit_string(const char *str) {
-    for (const char *p = str; *p != '\0'; p++) {
-        zw3021_emit_char(*p);
-    }
+    return output_current();
 }
 
 static void zw3021_emit_match_output(uint16_t match_id) {
     char value[ZW3021_STORAGE_MAX_LEN + 1];
-
-    int ret = zw3021_storage_get(match_id, value, sizeof(value));
-    if (ret != 0) {
-        LOG_DBG("zw3021: no stored output string for id=%u", match_id);
+    bool send_enter = false;
+    if (zw3021_storage_get(match_id, value, sizeof(value)) != 0 ||
+        zw3021_storage_get_enter(match_id, &send_enter) != 0) {
         return;
     }
-
-    zw3021_emit_string(value);
-
-    bool send_enter = false;
-    zw3021_storage_get_enter(match_id, &send_enter);
+    for (const char *p = value; *p; p++) {
+        int offset = zw3021_char_to_offset(*p);
+        if (offset < 0 || !emit_key(offset, *p >= 'A' && *p <= 'Z')) {
+            return;
+        }
+    }
     if (send_enter) {
         k_sleep(K_MSEC(ZW3021_OUTPUT_ENTER_DELAY_MS));
-        zw3021_emit_enter();
+        emit_key(ZW3021_OUTPUT_ENTER_OFFSET, false);
     }
 }
 #endif /* IS_ENABLED(CONFIG_ZW3021_STORAGE) */
@@ -678,6 +698,10 @@ static void zw3021_emit_match_output(uint16_t match_id) {
 static void zw3021_handle_finger_event(const struct device *dev) {
     const struct zw3021_config *cfg = dev->config;
 
+#ifdef ZW3021_LOCAL_ENDPOINT
+    match_epoch = atomic_get(&output_epoch);
+    match_endpoint = zmk_endpoints_selected();
+#endif
     LOG_INF("zw3021: finger detected");
     k_spinlock_key_t key = k_spin_lock(&state_lock);
     last_match.state = "checking";

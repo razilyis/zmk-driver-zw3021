@@ -212,7 +212,7 @@ int zw3021_storage_get_name(uint16_t id, char *out, size_t out_len) {
 
     ssize_t ret = nvs_read(&zw3021_nvs, id + ZW3021_STORAGE_NAME_KEY_OFFSET, out, out_len - 1);
     if (ret <= 0) {
-        return -ENOENT;
+        return ret < 0 ? (int)ret : -ENOENT;
     }
 
     size_t written = (size_t)ret < out_len - 1 ? (size_t)ret : out_len - 1;

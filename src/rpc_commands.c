@@ -233,6 +233,24 @@ static void cmd_get_fingers(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
     rpc_send_ok(req_id, data, tx);
 }
 
+struct slot_output {
+    bool has_value;
+    bool enter;
+    char name[ZW3021_STORAGE_NAME_MAX_LEN + 1];
+};
+
+static bool read_output(uint16_t id, struct slot_output *slot) {
+    char value[ZW3021_STORAGE_MAX_LEN + 1];
+    int ret = zw3021_storage_get(id, value, sizeof(value));
+    if ((ret && ret != -ENOENT) || zw3021_storage_get_enter(id, &slot->enter)) {
+        return false;
+    }
+    slot->has_value = ret == 0;
+    slot->name[0] = 0;
+    ret = zw3021_storage_get_name(id, slot->name, sizeof(slot->name));
+    return ret == 0 || ret == -ENOENT;
+}
+
 static void cmd_get_finger(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
     int id = json_find_int(line, "finger_id", -1);
     if (id <= 0 || id > 255) {
@@ -243,22 +261,17 @@ static void cmd_get_finger(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
     /* Deliberately does not return the stored value itself -- see the
      * WRITE-ONLY BY DESIGN note at the top of this file. The display name
      * is not a secret, so it's returned as-is (escaped for JSON safety). */
-    char value[ZW3021_STORAGE_MAX_LEN + 1];
-    int ret = zw3021_storage_get((uint16_t)id, value, sizeof(value));
-    bool has_value = ret == 0;
-    bool send_enter = false;
-    if ((ret < 0 && ret != -ENOENT) || zw3021_storage_get_enter((uint16_t)id, &send_enter)) {
+    struct slot_output slot;
+    if (!read_output(id, &slot)) {
         rpc_send_error(req_id, "storage read failed", tx);
         return;
     }
-    char name[ZW3021_STORAGE_NAME_MAX_LEN + 1] = "";
-    zw3021_storage_get_name((uint16_t)id, name, sizeof(name));
     char name_esc[ZW3021_STORAGE_NAME_MAX_LEN * 2 + 1];
-    json_escape(name, name_esc, sizeof(name_esc));
+    json_escape(slot.name, name_esc, sizeof(name_esc));
 
     char data[ZW3021_RPC_RESPONSE_MAX - 32];
     snprintf(data, sizeof(data), "{\"finger_id\":%d,\"has_value\":%s,\"enter\":%s,\"name\":\"%s\"}", id,
-             has_value ? "true" : "false", send_enter ? "true" : "false", name_esc);
+             slot.has_value ? "true" : "false", slot.enter ? "true" : "false", name_esc);
     rpc_send_ok(req_id, data, tx);
 }
 
@@ -269,21 +282,19 @@ static void cmd_get_slots(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
         snprintf(buf, sizeof(buf), "{\"ok\":true,\"req_id\":%d,\"data\":{\"s\":[", req_id);
 
     for (int id = 1; id <= ZW3021_RPC_UI_SLOT_COUNT; id++) {
-        char value[ZW3021_STORAGE_MAX_LEN + 1];
-        bool has_value = zw3021_storage_get((uint16_t)id, value, sizeof(value)) == 0;
-        bool send_enter = false;
-        zw3021_storage_get_enter((uint16_t)id, &send_enter);
-
-        char name[ZW3021_STORAGE_NAME_MAX_LEN + 1] = "";
-        zw3021_storage_get_name((uint16_t)id, name, sizeof(name));
+        struct slot_output slot;
+        if (!read_output(id, &slot)) {
+            rpc_send_error(req_id, "storage read failed", tx);
+            return;
+        }
         char name_esc[ZW3021_STORAGE_NAME_MAX_LEN * 2 + 1];
-        json_escape(name, name_esc, sizeof(name_esc));
+        json_escape(slot.name, name_esc, sizeof(name_esc));
 
         bool has_template = false;
         bool template_valid = zw3021_get_enrolled((uint16_t)id, &has_template) == 0;
         int written = snprintf(
             buf + pos, sizeof(buf) - (size_t)pos, "%s[%d,%d,%d,\"%s\",%d,%d]",
-            id == 1 ? "" : ",", id, has_value ? 1 : 0, send_enter ? 1 : 0, name_esc,
+            id == 1 ? "" : ",", id, slot.has_value ? 1 : 0, slot.enter ? 1 : 0, name_esc,
             template_valid ? 1 : 0, (template_valid && has_template) ? 1 : 0);
         if (written < 0 || (size_t)written >= sizeof(buf) - (size_t)pos) {
             rpc_send_error(req_id, "slot response too large", tx);
