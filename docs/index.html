@@ -3,26 +3,24 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#f4f5f8" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0a0a0c" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f3f6f3" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0b1715" media="(prefers-color-scheme: dark)">
 <title>ZW3021 設定</title>
 <style>
   :root {
-    --bg: #f4f5f8;
-    --bg-glow-1: rgba(0, 113, 227, 0.07);
-    --bg-glow-2: rgba(106, 93, 248, 0.05);
+    --bg: #f3f6f3;
     --panel: #ffffff;
-    --panel-2: #f4f5f8;
+    --panel-2: #f3f6f3;
     --panel-border: rgba(20, 22, 28, 0.08);
     --panel-border-strong: rgba(20, 22, 28, 0.14);
-    --text: #1c1d20;
-    --text-dim: #6b6f76;
-    --accent: #0071e3;
-    --accent-2: #6a5df8;
-    --accent-dim: rgba(0, 113, 227, 0.1);
-    --accent-dim-2: rgba(0, 113, 227, 0.18);
+    --text: #112e29;
+    --text-dim: #526963;
+    --accent: #006953;
+    --accent-2: #006953;
+    --accent-dim: rgba(0, 117, 89, 0.1);
+    --accent-dim-2: rgba(0, 117, 89, 0.18);
     --on-accent: #ffffff;
-    --ok: #1f8a3b;
+    --ok: #006953;
     --ok-dim: rgba(31, 138, 59, 0.12);
     --err: #d70015;
     --err-dim: rgba(215, 0, 21, 0.09);
@@ -31,27 +29,25 @@
     --shadow-sm: 0 1px 2px rgba(15, 20, 30, 0.05);
     --shadow-md: 0 1px 2px rgba(15, 20, 30, 0.04), 0 8px 24px rgba(15, 20, 30, 0.06);
     --shadow-lg: 0 4px 12px rgba(15, 20, 30, 0.08), 0 24px 64px rgba(15, 20, 30, 0.14);
-    --topbar-bg: rgba(244, 245, 248, 0.75);
+    --topbar-bg: rgba(243, 246, 243, 0.75);
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     --radius: 20px;
     --radius-sm: 12px;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #0a0a0c;
-      --bg-glow-1: rgba(10, 132, 255, 0.1);
-      --bg-glow-2: rgba(122, 108, 255, 0.07);
-      --panel: #17181c;
-      --panel-2: #101114;
+      --bg: #0b1715;
+      --panel: #132320;
+      --panel-2: #0d1c19;
       --panel-border: rgba(255, 255, 255, 0.09);
       --panel-border-strong: rgba(255, 255, 255, 0.16);
       --text: #f2f3f5;
-      --text-dim: #9a9ea6;
-      --accent: #2b8fff;
-      --accent-2: #8d7dff;
-      --accent-dim: rgba(43, 143, 255, 0.14);
-      --accent-dim-2: rgba(43, 143, 255, 0.24);
-      --on-accent: #ffffff;
+      --text-dim: #a1bcb3;
+      --accent: #70e2bd;
+      --accent-2: #70e2bd;
+      --accent-dim: rgba(112, 226, 189, 0.14);
+      --accent-dim-2: rgba(112, 226, 189, 0.24);
+      --on-accent: #082d26;
       --ok: #34d15e;
       --ok-dim: rgba(52, 209, 94, 0.15);
       --err: #ff4d42;
@@ -61,7 +57,7 @@
       --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
       --shadow-md: 0 2px 6px rgba(0, 0, 0, 0.35), 0 14px 40px rgba(0, 0, 0, 0.35);
       --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.5), 0 32px 80px rgba(0, 0, 0, 0.5);
-      --topbar-bg: rgba(10, 10, 12, 0.7);
+      --topbar-bg: rgba(11, 23, 21, 0.7);
     }
   }
 
@@ -70,10 +66,10 @@
   body {
     margin: 0;
     min-height: 100vh;
-    background:
-      radial-gradient(1000px 520px at 18% -6%, var(--bg-glow-1), transparent 60%),
-      radial-gradient(900px 480px at 85% -4%, var(--bg-glow-2), transparent 60%),
-      var(--bg);
+    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+    accent-color: var(--accent);
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "Hiragino Sans", "Yu Gothic UI", Roboto, sans-serif;
     -webkit-font-smoothing: antialiased;
@@ -90,33 +86,27 @@
     background: var(--topbar-bg);
     border-bottom: 1px solid var(--panel-border);
   }
-  .topbar-inner {
-    max-width: 860px;
-    margin: 0 auto;
-    padding: 12px 20px;
-    display: flex;
-    align-items: center;
-    gap: 12px;
+  .topbar-inner, main {
+    width: min(100%, 1056px);
+    margin-inline: auto;
+    padding-inline: 32px;
   }
-  .brand-mark {
-    width: 34px; height: 34px;
-    border-radius: 10px;
-    background: linear-gradient(135deg, var(--accent), var(--accent-2));
-    color: #fff;
-    display: grid;
-    place-items: center;
-    box-shadow: var(--shadow-sm);
-    flex: none;
-  }
-  .brand-mark svg { width: 20px; height: 20px; }
-  .brand-title { font-size: 0.98rem; font-weight: 700; letter-spacing: -0.01em; line-height: 1.2; }
-  .brand-sub { font-size: 0.72rem; color: var(--text-dim); line-height: 1.3; }
-
-  main {
-    max-width: 860px;
-    margin: 0 auto;
-    padding: 28px 20px 72px;
-  }
+  .topbar-inner { display: flex; align-items: center; gap: 12px; min-height: 76px; }
+  .brand-mark { width: 38px; height: 38px; color: var(--accent); }
+  .brand-title { font: 750 21px/1 system-ui, sans-serif; letter-spacing: -.045em; }
+  .brand-sub { padding-left: 16px; border-left: 1px solid var(--panel-border-strong);
+    color: var(--text-dim); font-size: 13px; font-weight: 600; }
+  .guide { margin-left: auto; position: relative; }
+  .guide summary { cursor: pointer; list-style: none; display: flex; align-items: center;
+    gap: 7px; font-size: 13px; font-weight: 600; min-height: 44px; }
+  .guide summary::-webkit-details-marker { display:none; }
+  .guide[open] summary { color:var(--accent); }
+  .guide section { max-height:70dvh; overflow:auto; position:absolute; right:0; top:100%; width:min(340px, 88vw); font-size:14px;
+    padding:22px; border-radius:16px; background:var(--panel); box-shadow:var(--shadow-lg);
+    border:1px solid var(--panel-border); line-height:1.8; }
+  .guide p { margin:4px 0 14px; color:var(--text-dim); }
+  .guide p:last-child { margin-bottom:0; }
+  main { padding-block:36px; margin-block:auto; }
 
   /* ---- generic card ---- */
   .card {
@@ -319,14 +309,7 @@
   }
 
   /* ---- connect screen ---- */
-  #connectScreen { text-align: center; padding: 40px 0 20px; }
-  .hero-fp {
-    width: 108px; height: 108px;
-    margin: 0 auto 22px;
-    color: var(--accent);
-    animation: fp-pulse 2.6s ease-in-out infinite;
-  }
-  .hero-fp svg, .fingerprint-icon svg { width: 100%; height: 100%; display: block; }
+  .fingerprint-icon svg { width: 100%; height: 100%; display: block; }
   .fp-rings circle {
     fill: none;
     stroke: currentColor;
@@ -343,79 +326,95 @@
     0%, 100% { transform: scale(1); opacity: 0.85; }
     50% { transform: scale(1.05); opacity: 1; }
   }
-  .hero-title {
-    font-size: clamp(1.6rem, 4.5vw, 2.1rem);
-    font-weight: 800;
-    letter-spacing: -0.025em;
-    margin: 0 0 8px;
-    background: linear-gradient(120deg, var(--text) 30%, var(--accent) 75%, var(--accent-2));
-    -webkit-background-clip: text;
-    background-clip: text;
-    -webkit-text-fill-color: transparent;
-    color: transparent;
+  .pairing {
+    display:grid; grid-template-columns: 45% 1fr; background:var(--panel);
+    box-shadow:0 22px 60px -28px #0a3e3038, 0 2px 6px #0a3e3008;
+    border-radius:26px; overflow:hidden; border:1px solid var(--panel-border);
   }
-  .hero-sub {
-    color: var(--text-dim);
-    font-size: 0.92rem;
-    max-width: 480px;
-    margin: 0 auto 30px;
-    line-height: 1.7;
+  .sensor-art {
+    color:#92edd0; position:relative; display:grid; place-items:center;
+    background:radial-gradient(ellipse at center,#166451 0%,#07483d 43%,#04352f 86%);
+    isolation:isolate;
   }
-  .conn-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-    gap: 14px;
-    max-width: 640px;
-    margin: 0 auto 22px;
-    text-align: left;
+  .sensor-art::before {
+    content:""; position:absolute; inset:0; z-index:-1;
+    background-image:linear-gradient(#afffe812 1px,transparent 1px),
+      linear-gradient(90deg,#afffe812 1px,transparent 1px);
+    background-size:32px 32px; background-position:center;
   }
-  .conn-card {
-    display: block;
-    width: 100%;
-    background: var(--panel);
-    border: 1px solid var(--panel-border);
-    border-radius: var(--radius);
-    padding: 20px;
-    text-align: left;
-    box-shadow: var(--shadow-md);
-    transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  .sensor-art svg { width:88%; max-height:420px; }
+  .art-label { position:absolute; inset:26px 28px auto; display:flex; align-items:center;
+    justify-content:space-between; font: 11px var(--mono); letter-spacing:.13em; color:#abdece; }
+  .art-label::after { content:""; width:46px; height:10px;
+    background:repeating-linear-gradient(90deg,currentColor 0 1px,transparent 1px 5px); }
+  .art-label.bottom { top:auto; bottom:26px; }
+  .art-label.bottom::after { content:"+"; background:none; width:auto; height:auto; font-size:20px; }
+  .pairing-body { padding: clamp(36px, 5vw, 62px) clamp(30px, 4.4vw, 56px); align-self:center; }
+  .eyebrow { color:var(--accent); font: 650 12px var(--mono); letter-spacing:.13em;
+    display:flex; align-items:center; gap:10px; margin:0 0 14px; }
+  .eyebrow::before { content:""; width:23px; height:2px; background:currentColor; }
+  .hero-title { font-size:clamp(26px,3.1vw,36px); line-height:1.4; margin:0; letter-spacing:-.045em; }
+  .hero-sub { font-size:15px; line-height:1.85; color:var(--text-dim); margin:12px 0 30px; }
+  .conn-grid { display:grid; gap:12px; }
+  .conn-card { width:100%; padding:18px; border:1px solid var(--panel-border-strong);
+    border-radius:16px; display:grid; grid-template-columns:auto 1fr; align-items:center;
+    column-gap:16px; row-gap:4px; text-align:left;
+    transition:background .18s,transform .18s,border-color .18s; }
+  .conn-card:hover:enabled { transform:translateY(-2px); border-color:var(--accent); background:var(--accent-dim); }
+  #connectUsbBtn { background:var(--accent); color:var(--on-accent); border-color:transparent; }
+  #connectUsbBtn:hover:enabled { filter:brightness(1.08); }
+  .conn-icon { display:grid; place-items:center; grid-row:span 2; width:44px; height:44px;
+    border-radius:13px; color:var(--accent); background:var(--accent-dim); }
+  #connectUsbBtn .conn-icon { background:color-mix(in srgb,currentColor 15%,transparent); color:inherit; }
+  .conn-icon svg { width:24px; height:24px; }
+  .conn-title { line-height:1.4; font-weight:700; font-size:17px;
+    display:flex; align-items:center; justify-content:space-between; }
+  .arrow { width:20px; height:20px; transition:transform .18s; }
+  .conn-card:hover .arrow { transform:translateX(3px); }
+  .conn-desc { color:var(--text-dim); font-size:13px; line-height:1.55; margin:0; }
+  #connectUsbBtn .conn-desc { color:inherit; opacity:.93; }
+  .req-note { display:flex; align-items:center; gap:7px; font-size:12px; color:var(--text-dim); margin:24px 0 0; }
+  .req-note svg { width:16px; height:16px; flex:none; }
+  #disconnectReason:not([hidden]) { padding:12px 16px; border-radius:12px; background:var(--err-dim); font-size:14px; }
+  @media(max-width:820px) {
+    .pairing { grid-template-columns:38% 1fr; }
+    .pairing-body { padding:34px 24px; }
+    .art-label { inset-inline:18px; }
   }
-  .conn-card:hover { transform: translateY(-2px); border-color: var(--accent); box-shadow: var(--shadow-lg); }
-  .conn-card:active { transform: translateY(0) scale(0.99); }
-  .conn-icon {
-    width: 42px; height: 42px;
-    border-radius: 12px;
-    background: var(--accent-dim);
-    color: var(--accent);
-    display: grid;
-    place-items: center;
-    margin-bottom: 12px;
+  @media(max-width:680px) {
+    .topbar-inner, main { padding-inline:16px; }
+    .topbar-inner { min-height:62px; gap:8px; }
+    .brand-title { font-size:18px; }
+    .brand-mark { width:30px; height:30px; }
+    .brand-sub { font-size:11px; padding-left:8px; }
+    .guide summary { font-size:12px; }
+    main { padding-block:20px; }
+    .pairing { display:block; border-radius:20px; }
+    .sensor-art { height:clamp(146px,43vw,210px); }
+    .sensor-art svg { height:100%; position:absolute; }
+    .art-label { top:14px; font-size:9px; }
+    .art-label.bottom { bottom:10px; }
+    .pairing-body { padding:24px 20px; }
+    .eyebrow { display:none; }
+    .hero-sub { margin:8px 0 20px; font-size:14px; }
+    .conn-card { padding:14px 12px; column-gap:10px; }
+    .conn-icon { width:36px; height:36px; }
+    .conn-title { font-size:16px; }
+    .conn-desc { font-size:12px; }
+    .req-note { margin-top:18px; }
+    .card { padding:16px; }
+    .statusbar { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+    .statusbar .spacer { display:none; }
+    #disconnectBtn { grid-column:span 2; }
   }
-  .conn-icon svg { width: 22px; height: 22px; }
-  .conn-title {
-    font-size: 1rem;
-    font-weight: 700;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin-bottom: 6px;
+  @media(max-width:370px) {
+    .brand-sub { display:none; }
+    .hero-title { font-size:23px; }
+    .pairing-body { padding:20px 14px; }
+    .conn-title { font-size:15px; }
+    .conn-card { padding:12px 9px; }
+    .card-head .btn { padding:9px; font-size:12px; }
   }
-  .conn-title .arrow { margin-left: auto; color: var(--accent); transition: transform 0.15s ease; }
-  .conn-card:hover .arrow { transform: translateX(3px); }
-  .conn-desc { font-size: 0.8rem; color: var(--text-dim); line-height: 1.7; margin: 0; }
-  .req-note {
-    font-size: 0.76rem;
-    color: var(--text-dim);
-    max-width: 560px;
-    margin: 0 auto;
-    line-height: 1.7;
-    display: flex;
-    gap: 8px;
-    align-items: flex-start;
-    text-align: left;
-    justify-content: center;
-  }
-  .req-note svg { width: 15px; height: 15px; flex: none; margin-top: 2px; opacity: 0.7; }
 
   #app { display: none; }
   #app.visible { display: block; animation: app-in 0.25s ease; }
@@ -429,10 +428,7 @@
     display: grid;
     grid-template-columns: repeat(5, 1fr);
     gap: 10px;
-    margin-top: 14px;
-  }
-  @media (max-width: 640px) {
-    .slot-grid { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); }
+    margin: 20px 0;
   }
   .slot-btn {
     position: relative;
@@ -500,7 +496,7 @@
     background: linear-gradient(180deg, var(--accent), var(--accent-2));
   }
   .save-row { display: flex; justify-content: flex-end; margin-top: 14px; }
-  .action-row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 18px; }
+
 
   .danger-zone {
     margin-top: 20px;
@@ -667,11 +663,53 @@
     text-align: center;
     font-size: 0.72rem;
     color: var(--text-dim);
-    opacity: 0.75;
-    padding: 8px 20px 36px;
+    display:flex; align-items:center; justify-content:center; gap:7px;
+    padding: 8px 16px 28px;
   }
 
+  #app > h1 { font-size:26px; margin:0 0 18px; }
+  .statusbar { background:#073f36; color:#f1fff9; gap:clamp(14px,3vw,42px); }
+  .statusbar .status-k { color:#bddcd3; margin-bottom:4px; }
+  .statusbar .dot { background:#94b7ad; width:8px; height:8px; }
+  .statusbar .dot.on { background:#76edba; box-shadow:0 0 0 4px #76edba22; }
+  .statusbar .dot.busy { background:#ffc26e; }
+  .statusbar #matchLabel[data-state=matched] { color:#91f5c3; }
+  .statusbar #matchLabel:is([data-state=unmatched],[data-state=error],[data-state=timeout]) { color:#ffb3a8; }
+  #disconnectBtn { background:#ffffff0e; color:white; border-color:#ffffff42; }
+  #disconnectBtn:hover { background:#ffffff22; }
+  .slot-btn { min-width:0; padding:20px 8px 16px; }
+  .slot-btn .slot-num { position:absolute; top:12px; left:12px; font:600 12px var(--mono); color:var(--text-dim); }
+  .slot-btn .slot-name { display:block; margin:8px 0; font-size:14px; }
+  .slot-name:empty::after { content:"名前なし"; color:var(--text-dim); font-weight:400; }
+  .slot-fp { width:34px; height:34px; }
+  .slot-btn.selected::after { content:"✓"; position:absolute; right:10px; top:9px; font-weight:bold; color:var(--accent); }
+  .slot-btn .slot-status, .slot-btn .slot-template-status { font-size:12px; }
+  .slot-detail { scroll-margin-top:90px; border:0; border-block:1px solid var(--panel-border); border-radius:0;
+    padding:22px 0; margin-bottom:20px; box-shadow:none; }
+  .detail-head { display:flex; align-items:center; gap:12px; justify-content:space-between; }
+  .detail-head h3 { margin:0; overflow-wrap:anywhere; }
+  .detail-head h3::before { flex:none; }
+  .edit-fields { display:grid; grid-template-columns:1fr 1.2fr; gap:20px; margin-top:20px; }
+  .field-label { min-height:24px; font-size:14px; color:var(--text); }
+  .reveal { display:flex; align-items:center; margin:8px 0; font-size:13px; gap:4px; cursor:pointer; }
+  .dz-head { cursor:pointer; padding:12px 14px; font-size:13px; }
+  .save-row .btn { padding:13px 28px; }
+  @media(max-width:740px) {
+    .slot-grid { grid-template-columns:minmax(0,1fr); gap:6px; }
+    .slot-btn { display:grid; grid-template-columns:24px 28px minmax(0,1fr) auto;
+      gap:8px; align-items:center; text-align:left; padding:8px 10px; }
+    .slot-btn .slot-num { position:static; grid-row:1; grid-column:1; }
+    .slot-btn.selected::after { content:none; }
+    .slot-fp { width:25px; height:25px; margin:0; }
+    .slot-badges { margin:0; align-items:end; }
+    .slot-btn .slot-status, .slot-btn .slot-template-status { font-size:11px; }
+    .edit-fields { display:block; }
+    .save-row .btn { width:100%; }
+    input:is([type=text],[type=password]) { font-size:16px; }
+    .modal { max-height:90dvh; overflow:auto; }
+  }
   @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior:auto; }
     *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
   }
 </style>
@@ -680,39 +718,73 @@
 
 <header class="topbar">
   <div class="topbar-inner">
-    <div class="brand-mark" aria-hidden="true">
-      <svg viewBox="0 0 96 96" fill="none" stroke="currentColor" stroke-linecap="round">
-        <circle cx="48" cy="48" r="12" stroke-width="7" stroke-dasharray="56 20"/>
-        <circle cx="48" cy="48" r="26" stroke-width="7" stroke-dasharray="70 50" transform="rotate(120 48 48)"/>
-        <circle cx="48" cy="48" r="40" stroke-width="7" stroke-dasharray="110 66" transform="rotate(230 48 48)"/>
-      </svg>
-    </div>
-    <div>
-      <div class="brand-title">ZW3021 設定</div>
-      <div class="brand-sub">指紋センサー — 出力文字列と登録の管理</div>
-    </div>
+    <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true">
+      <symbol id="print" viewBox="0 0 40 40">
+        <g fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
+          <path d="M9 6Q20 -1 31 6M3 21C3 2 37 0 37 21M3 28Q7 25 7 20C7 5 33 5 33 20Q33 26 37 29"/>
+          <path d="M7 32Q12 28 12 20C12 10 28 10 28 20Q28 29 33 33M12 35Q17 29 17 20C17 16 23 16 23 20Q23 30 28 36M18 37L20 32"/>
+        </g>
+      </symbol>
+      <use href="#print"/>
+    </svg>
+    <div class="brand-title">ZW3021</div>
+    <div class="brand-sub">指紋センサー設定</div>
+    <details class="guide">
+      <summary><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9 9a3 3 0 1 1 4 3c-1 .5-1 1-1 2m0 3v.1"/></svg>接続ガイド</summary>
+      <section>
+        <b>USB</b><p>センサー搭載側をデータ通信対応のケーブルで接続し、他のシリアル端末を閉じてください。Torabo-chan は同名のポートを選びます。</p>
+        <b>Bluetooth</b><p>Torabo-chan は使用中のプロファイルをこのPCとペアリングしてから選びます。機器名が表示されない場合があります。</p>
+        <b>対応環境</b><p>PC版の Chrome または Edge で開いてください。Firefox と Safari は非対応です。</p>
+      </section>
+    </details>
   </div>
 </header>
 
 <main>
   <div id="connectScreen">
     <p id="disconnectReason" role="alert" hidden style="color: var(--err)"></p>
-    <div class="hero-fp" aria-hidden="true">
-      <svg viewBox="0 0 96 96">
-        <g class="fp-rings">
-          <circle class="r1" cx="48" cy="48" r="10" stroke-width="4.5" stroke-dasharray="46 17"/>
-          <circle class="r2" cx="48" cy="48" r="20" stroke-width="4.5" stroke-dasharray="42 21"/>
-          <circle class="r3" cx="48" cy="48" r="30" stroke-width="4.5" stroke-dasharray="60 34"/>
-          <circle class="r4" cx="48" cy="48" r="40" stroke-width="4.5" stroke-dasharray="88 38"/>
-        </g>
-      </svg>
-    </div>
-    <h1 class="hero-title">指紋センサーを接続</h1>
-    <p class="hero-sub">
-      USBまたはBluetooth経由で、指ごとの出力文字列と指紋登録を
-      ブラウザから管理します。データはこのタブとデバイスの間だけで
-      やり取りされ、外部には一切送信されません。
-    </p>
+    <div class="pairing">
+      <div class="sensor-art" aria-hidden="true">
+        <span class="art-label">ZW3021</span>
+        <svg viewBox="0 0 380 380" fill="none">
+          <defs>
+            <linearGradient id="ridges" x2="0" y2="1"><stop stop-color="#75d8b2"/><stop offset=".54" stop-color="#bcffcf"/><stop offset="1" stop-color="#50bca5"/></linearGradient>
+            <linearGradient id="beam" x2="0" y2="1"><stop stop-color="#93ffbe" stop-opacity="0"/><stop offset="1" stop-color="#93ffbe" stop-opacity=".25"/></linearGradient>
+            <clipPath id="oval"><rect x="31" y="13" width="228" height="280" rx="114"/></clipPath>
+          </defs>
+          <g stroke="#abedd8" stroke-opacity=".32">
+            <circle cx="190" cy="190" r="174" stroke-dasharray="1 7" stroke-width="5"/>
+            <circle cx="190" cy="190" r="156" stroke-opacity=".15"/>
+          </g>
+          <path d="M48 82V48h34m216 0h34v34M48 298v34h34m216 0h34v-34" stroke="#8cddc2" stroke-width="2.5"/>
+          <g transform="translate(45 40) rotate(15 145 150)" clip-path="url(#oval)" stroke="url(#ridges)" stroke-width="3.65" stroke-linecap="round">
+          <path d="M116 255 Q138 219 136 132 C136 126.7 139.9 123 145 123 S154 126.7 154 132 Q154 209 174 244"/>
+          <path d="M109 252 Q131 216 129 132 C129 122.6 135.9 116 145 116 S161 122.6 161 132 Q161 207 181 242" stroke-dasharray="87 11 135 9 600"/>
+          <path d="M102 249 Q124 213 122 132 C122 118.4 131.9 109 145 109 S168 118.4 168 132 Q168 205 188 240" stroke-dasharray="180 12 163 10 450"/>
+          <path d="M95 246 Q117 210 115 132 C115 114.3 127.9 102 145 102 S175 114.3 175 132 Q175 203 195 238" stroke-dasharray="41 10 225 11 500"/>
+          <path d="M88 243 Q110 207 108 132 C108 110.2 123.9 95 145 95 S182 110.2 182 132 Q182 201 202 236"/>
+          <path d="M81 240 Q103 204 101 132 C101 106.0 119.9 88 145 88 S189 106.0 189 132 Q189 199 209 234" stroke-dasharray="87 11 135 9 600"/>
+          <path d="M74 237 Q96 201 94 132 C94 101.9 115.9 81 145 81 S196 101.9 196 132 Q196 197 216 232" stroke-dasharray="180 12 163 10 450"/>
+          <path d="M67 234 Q89 198 87 132 C87 97.8 111.9 74 145 74 S203 97.8 203 132 Q203 195 223 230" stroke-dasharray="41 10 225 11 500"/>
+          <path d="M60 231 Q82 195 80 132 C80 93.7 108.0 67 145 67 S210 93.7 210 132 Q210 193 230 228"/>
+          <path d="M53 228 Q75 192 73 132 C73 89.5 104.0 60 145 60 S217 89.5 217 132 Q217 191 237 226" stroke-dasharray="87 11 135 9 600"/>
+          <path d="M46 225 Q68 189 66 132 C66 85.4 100.0 53 145 53 S224 85.4 224 132 Q224 189 244 224" stroke-dasharray="180 12 163 10 450"/>
+          <path d="M39 222 Q61 186 59 132 C59 81.3 96.0 46 145 46 S231 81.3 231 132 Q231 187 251 222" stroke-dasharray="41 10 225 11 500"/>
+          <path d="M32 219 Q54 183 52 132 C52 77.1 92.0 39 145 39 S238 77.1 238 132 Q238 185 258 220"/>
+          <path d="M25 216 Q47 180 45 132 C45 73.0 88.0 32 145 32 S245 73.0 245 132 Q245 183 265 218" stroke-dasharray="87 11 135 9 600"/>
+          <path d="M18 213 Q40 177 38 132 C38 68.9 84.0 25 145 25 S252 68.9 252 132 Q252 181 272 216" stroke-dasharray="180 12 163 10 450"/>
+            <path d="M145 132Q148 218 120 262M154 185q2 46 22 76M148 219q-1 24 13 47M142 242l-6 23M148 252l2 18" stroke="#79dbc0"/>
+          </g>
+          <path fill="url(#beam)" d="M22 147h336v61H22z"/>
+          <path d="M21 208h338" stroke="#baffbd" stroke-width="2"/>
+          <g fill="#caffca"><circle cx="21" cy="208" r="3"/><circle cx="359" cy="208" r="3"/></g>
+        </svg>
+        <span class="art-label bottom">FINGERPRINT</span>
+      </div>
+      <div class="pairing-body">
+        <p class="eyebrow" lang="en">DEVICE SETUP</p>
+        <h1 class="hero-title">指紋センサーを接続</h1>
+        <p class="hero-sub">指ごとに出力文字列を設定できます。<br>接続方法を選んでください。</p>
 
     <div class="conn-grid">
       <button id="connectUsbBtn" class="conn-card">
@@ -727,11 +799,7 @@
         <span class="conn-title">USBで接続
           <svg class="arrow" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
         </span>
-        <p class="conn-desc">
-          ZW3021センサーが付いているキーボードの半分をUSB接続してから
-          クリックし、ブラウザのポート選択ダイアログでそのシリアルポートを
-          選んでください(Web Serial API)。
-        </p>
+        <span class="conn-desc">ケーブルをつなぎ、ポートを選択</span>
       </button>
 
       <button id="connectBleBtn" class="conn-card">
@@ -743,22 +811,20 @@
         <span class="conn-title">Bluetoothで接続
           <svg class="arrow" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
         </span>
-        <p class="conn-desc">
-          センサー側キーボードの電源が入っていれば配線不要です。クリックして
-          デバイス選択ダイアログでこのキーボードを選んでください
-          (Web Bluetooth API)。初回接続時はOSのペアリングが必要になる
-          ことがあります。
-        </p>
+        <span class="conn-desc">近くのデバイスから選択</span>
       </button>
     </div>
 
     <p class="req-note">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 8h.01M12 11v5"/></svg>
-      <span>Chrome または Edge 89以上、かつsecure context(HTTPS・localhost・ローカルファイル)が必要です。Firefox/Safariでは動作しません。</span>
+      <span>PC版の Chrome・Edge に対応しています。</span>
     </p>
+      </div>
+    </div>
   </div>
 
   <div id="app">
+    <h1 class="hero-title">指紋の管理</h1>
     <div class="card statusbar">
       <div class="status-item">
         <span id="connDot" class="dot"></span>
@@ -794,17 +860,82 @@
 
     <div class="card">
       <div class="card-head">
-        <h2>指スロット</h2>
+        <h2>指紋スロット</h2>
         <button id="refreshFingersBtn" class="btn">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6"/></svg>
           一覧を更新
         </button>
       </div>
       <p class="note" style="margin:0;">
-        指紋を登録してから、出力文字列とEnter送信を設定してください。再登録時もこの2項目は解除されます。
+        設定するスロットを選んでください。指紋の登録後に出力文字列とEnter送信を設定できます。
       </p>
 
       <div class="slot-grid" id="slotGrid"></div>
+
+      <div class="slot-detail" id="slotDetail" style="display:none;">
+        <div class="detail-head">
+          <h3 id="slotDetailTitle">指 1</h3>
+          <button id="slotEnrollBtn" class="btn">
+            <svg viewBox="0 0 40 40" aria-hidden="true"><use href="#print"/></svg>
+            指紋を登録
+          </button>
+        </div>
+        <p class="note">指紋を登録し直すと、保存した文字列とEnter設定が解除されます。</p>
+        <div class="edit-fields">
+
+        <div class="field">
+          <label class="field-label" for="slotNameInput">名前</label>
+          <input type="text" id="slotNameInput" placeholder="例: 会社PCログイン" maxlength="47">
+          <div class="field-help">表示用の名前です。最大47バイト（日本語で約15文字）。</div>
+        </div>
+
+        <div class="field">
+          <label class="field-label" for="slotValueInput">出力文字列
+            <span class="chip" id="slotValueDisplay">未設定</span>
+          </label>
+          <input type="password" id="slotValueInput" autocomplete="new-password" spellcheck="false" autocapitalize="none" autocorrect="off" placeholder="新しい文字列を入力" maxlength="31">
+          <label class="reveal"><input type="checkbox" id="showValue"> 入力中の文字列を表示</label>
+          <div class="field-help">半角英数字と ! @ # $ % ^ &amp; * ( ) - _ = + . , のみ、最大31文字。空欄なら保存済みの文字列を維持します。</div>
+        </div>
+
+        </div>
+        <label class="toggle-row">
+          <span>
+            <span class="t-title">照合成功後にEnterも送信する</span>
+            <span class="t-help" style="display:block;">パスワード入力後にそのままフォームを送信したい場合に。</span>
+          </span>
+          <input type="checkbox" id="slotEnterCheckbox" class="switch">
+        </label>
+
+        <div class="save-row">
+          <button id="slotSaveBtn" class="btn primary">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>
+            変更を保存
+          </button>
+        </div>
+
+        <details class="danger-zone">
+          <summary class="dz-head">指紋・出力設定の削除</summary>
+          <div class="dz-row">
+            <div class="dz-desc">
+              <b>出力文字列の削除</b>
+              保存済みの出力文字列とEnter設定を消します。指紋テンプレート自体は残ります。
+            </div>
+            <button id="slotDeleteBtn" class="btn danger">文字列を削除</button>
+          </div>
+          <div class="dz-row">
+            <div class="dz-desc">
+              <b>指紋テンプレートの削除</b>
+              登録した指紋を削除します。文字列とEnter設定は残ります。
+            </div>
+            <button id="slotDeleteTemplateBtn" class="btn danger">指紋のみ削除</button>
+          </div>
+          <div class="dz-row">
+            <div class="dz-desc"><b>指紋と出力設定の削除</b>指紋、文字列、Enter設定を削除します。名前は残ります。</div>
+            <button id="slotDeleteBothBtn" class="btn danger">まとめて削除</button>
+          </div>
+        </details>
+      </div>
 
       <details class="acc">
         <summary>「文字列」と「指紋」の表示について</summary>
@@ -846,71 +977,6 @@
         </div>
       </details>
 
-      <div class="slot-detail" id="slotDetail" style="display:none;">
-        <h3 id="slotDetailTitle">指 1</h3>
-
-        <div class="field">
-          <label class="field-label" for="slotNameInput">名前</label>
-          <input type="text" id="slotNameInput" placeholder="例: 会社PCログイン" maxlength="47">
-          <div class="field-help">任意、日本語可(最大47バイト = 日本語約15文字)。画面表示のみでタイプはされません。</div>
-        </div>
-
-        <div class="field">
-          <label class="field-label" for="slotValueInput">出力文字列
-            <span class="chip" id="slotValueDisplay">未設定</span>
-          </label>
-          <input type="password" id="slotValueInput" autocomplete="new-password" spellcheck="false" autocapitalize="none" autocorrect="off" placeholder="半角英数字 + ! @ # $ % ^ &amp; * ( ) - _ = + . , (新しい値で上書き)" maxlength="31">
-          <label><input type="checkbox" id="showValue"> 入力中の文字列を表示</label>
-          <div class="field-help">照合成功時にタイプされる文字列です(最大31文字)。上書きのみ可能で、保存済みの値は表示されません。</div>
-        </div>
-
-        <label class="toggle-row">
-          <span>
-            <span class="t-title">照合成功後にEnterも送信する</span>
-            <span class="t-help" style="display:block;">パスワード入力後にそのままフォームを送信したい場合に。</span>
-          </span>
-          <input type="checkbox" id="slotEnterCheckbox" class="switch">
-        </label>
-
-        <div class="save-row">
-          <button id="slotSaveBtn" class="btn primary">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 13l4 4L19 7"/></svg>
-            保存
-          </button>
-        </div>
-
-        <div class="action-row">
-          <button id="slotEnrollBtn" class="btn">
-            <svg viewBox="0 0 96 96" fill="none" stroke="currentColor" stroke-linecap="round" aria-hidden="true">
-              <circle cx="48" cy="48" r="14" stroke-width="9" stroke-dasharray="64 24"/>
-              <circle cx="48" cy="48" r="34" stroke-width="9" stroke-dasharray="92 60" transform="rotate(140 48 48)"/>
-            </svg>
-            指を登録
-          </button>
-        </div>
-
-        <div class="danger-zone">
-          <div class="dz-head">取り扱い注意</div>
-          <div class="dz-row">
-            <div class="dz-desc">
-              <b>出力文字列の削除</b>
-              保存済みの出力文字列とEnter設定を消します。指紋テンプレート自体は残ります。
-            </div>
-            <button id="slotDeleteBtn" class="btn danger">文字列を削除</button>
-          </div>
-          <div class="dz-row">
-            <div class="dz-desc">
-              <b>指紋テンプレートの削除</b>
-              センサー本体に登録された指紋データ自体を完全に削除します(PS_DeleteChar、取り消せません)。
-            </div>
-            <button id="slotDeleteTemplateBtn" class="btn danger">指紋のみ削除</button>
-          </div>
-          <div class="dz-row">
-            <div class="dz-desc"><b>指紋と出力設定の削除</b>指紋、文字列、Enter設定を削除します。名前は残ります。</div>
-            <button id="slotDeleteBothBtn" class="btn danger">まとめて削除</button>
-          </div>
-        </div>
-      </div>
     </div>
 
     <div class="card">
@@ -925,7 +991,8 @@
 </main>
 
 <footer>
-  データはローカルのUSB/Bluetooth接続のみでやり取りされます — サーバー送信や外部リクエストはありません。
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="4" y="10" width="16" height="12" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v3"/></svg>
+  設定データはデバイスと直接やり取りし、外部に送信しません。
 </footer>
 
 <div class="modal-overlay" id="enrollModal">
@@ -1367,6 +1434,16 @@
   const slotInfo = new Map(); // id -> { hasValue: bool, enter: bool }
 
   const el = (id) => document.getElementById(id);
+  const guide = document.querySelector(".guide");
+  document.addEventListener("click", event => {
+    if (guide.open && !guide.contains(event.target)) guide.open = false;
+  });
+  document.addEventListener("keydown", event => {
+    if (guide.open && event.key === "Escape") {
+      guide.open = false;
+      guide.querySelector("summary").focus();
+    }
+  });
   const connectScreen = el("connectScreen");
   const app = el("app");
   const debugLog = el("debugLog");
@@ -1632,20 +1709,19 @@
   /* ---- finger slot grid (fixed IDs 1-5) ---- */
 
   const SLOT_FP_SVG =
-    '<span class="slot-fp" aria-hidden="true"><svg viewBox="0 0 96 96" fill="none" stroke="currentColor" stroke-linecap="round">' +
-    '<circle cx="48" cy="48" r="14" stroke-width="9" stroke-dasharray="64 24"/>' +
-    '<circle cx="48" cy="48" r="34" stroke-width="9" stroke-dasharray="92 60" transform="rotate(140 48 48)"/>' +
-    '</svg></span>';
+    '<span class="slot-fp" aria-hidden="true"><svg viewBox="0 0 40 40"><use href="#print"/></svg></span>';
 
   function buildSlotGrid() {
     slotGrid.innerHTML = "";
     for (const id of SLOT_IDS) {
-      const btn = document.createElement("div");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.setAttribute("aria-controls", "slotDetail");
       btn.className = "slot-btn";
       btn.id = "slot-" + id;
       btn.innerHTML = SLOT_FP_SVG +
-        `<div class="slot-num">${id}</div><div class="slot-name"></div>` +
-        `<div class="slot-badges"><span class="slot-status">...</span><span class="slot-template-status">...</span></div>`;
+        `<span class="slot-num">0${id}</span><span class="slot-name"></span>` +
+        `<span class="slot-badges"><span class="slot-status">...</span><span class="slot-template-status">...</span></span>`;
       btn.addEventListener("click", () => selectSlot(id));
       slotGrid.appendChild(btn);
     }
@@ -1659,6 +1735,7 @@
     btn.classList.toggle("filled", !!(info && info.hasValue));
     btn.classList.toggle("templated", !!(info && info.templateValid && info.hasTemplate));
     btn.classList.toggle("selected", selectedSlot === id);
+    btn.setAttribute("aria-pressed", String(selectedSlot === id));
     const nameEl = btn.querySelector(".slot-name");
     nameEl.textContent = (info && info.name) || "";
     nameEl.title = (info && info.name) || "";
@@ -1806,9 +1883,13 @@
   function selectSlot(id) {
     if (selectedSlot === id) return;
     selectedSlot = id;
+    slotDetail.querySelector(".danger-zone").open = false;
     for (const otherId of SLOT_IDS) renderSlotStatus(otherId);
     showSlotDetail(id);
     updateActions();
+    if (slotDetail.getBoundingClientRect().top > window.innerHeight - 150) {
+      slotDetail.scrollIntoView({ block: "start" });
+    }
   }
 
   // What the name/enter fields were last set to by us (showSlotDetail or a
