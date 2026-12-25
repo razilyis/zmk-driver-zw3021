@@ -61,7 +61,9 @@ LOG_MODULE_REGISTER(zw3021_rpc_commands, CONFIG_ZMK_LOG_LEVEL);
  */
 #define ZW3021_RPC_SCAN_MAX_ID 100
 #define ZW3021_RPC_RESPONSE_MAX 224
-#define ZW3021_STATUS_RESPONSE_MAX 320
+#define ZW3021_STATUS_RESPONSE_MAX 352
+#define ZW3021_RPC_UI_SLOT_COUNT 5
+#define ZW3021_RPC_SLOTS_RESPONSE_MAX 896
 
 /* ===== Minimal JSON helpers (flat objects only, no nesting) ===== */
 
@@ -197,11 +199,13 @@ static void cmd_get_status(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
     const char *finger = state.finger < 0 ? "null" : (state.finger ? "true" : "false");
     int len = snprintf(response, sizeof(response),
                        "{\"ok\":true,\"req_id\":%d,\"data\":"
-                       "{\"busy\":%s,\"sequence\":%u,\"finger_id\":%u,\"result\":%d,"
+                       "{\"busy\":%s,\"ble_ready\":%s,\"sequence\":%u,\"finger_id\":%u,\"result\":%d,"
                        "\"stage\":%u,\"confirm\":%u,\"storage_error\":%s,\"timeout\":%s,"
                        "\"finger\":%s,\"captured\":%u,\"total\":%u,"
                        "\"match\":\"%s\",\"match_id\":%u,\"match_seq\":%u}}\n",
-                       req_id, state.busy ? "true" : "false", (unsigned int)state.sequence, state.id,
+                       req_id, state.busy ? "true" : "false",
+                       zw3021_ble_rpc_sensor_ready() ? "true" : "false",
+                       (unsigned int)state.sequence, state.id,
                        state.result, state.stage, state.confirm, state.storage_error ? "true" : "false",
                        state.result == -ETIMEDOUT ? "true" : "false", finger, state.captured,
                        state.total, state.match.state, state.match.id, (unsigned int)state.match.sequence);
@@ -256,6 +260,44 @@ static void cmd_get_finger(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
     snprintf(data, sizeof(data), "{\"finger_id\":%d,\"has_value\":%s,\"enter\":%s,\"name\":\"%s\"}", id,
              has_value ? "true" : "false", send_enter ? "true" : "false", name_esc);
     rpc_send_ok(req_id, data, tx);
+}
+
+static void cmd_get_slots(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
+    ARG_UNUSED(line);
+    char buf[ZW3021_RPC_SLOTS_RESPONSE_MAX];
+    int pos =
+        snprintf(buf, sizeof(buf), "{\"ok\":true,\"req_id\":%d,\"data\":{\"s\":[", req_id);
+
+    for (int id = 1; id <= ZW3021_RPC_UI_SLOT_COUNT; id++) {
+        char value[ZW3021_STORAGE_MAX_LEN + 1];
+        bool has_value = zw3021_storage_get((uint16_t)id, value, sizeof(value)) == 0;
+        bool send_enter = false;
+        zw3021_storage_get_enter((uint16_t)id, &send_enter);
+
+        char name[ZW3021_STORAGE_NAME_MAX_LEN + 1] = "";
+        zw3021_storage_get_name((uint16_t)id, name, sizeof(name));
+        char name_esc[ZW3021_STORAGE_NAME_MAX_LEN * 2 + 1];
+        json_escape(name, name_esc, sizeof(name_esc));
+
+        bool has_template = false;
+        bool template_valid = zw3021_get_enrolled((uint16_t)id, &has_template) == 0;
+        int written = snprintf(
+            buf + pos, sizeof(buf) - (size_t)pos, "%s[%d,%d,%d,\"%s\",%d,%d]",
+            id == 1 ? "" : ",", id, has_value ? 1 : 0, send_enter ? 1 : 0, name_esc,
+            template_valid ? 1 : 0, (template_valid && has_template) ? 1 : 0);
+        if (written < 0 || (size_t)written >= sizeof(buf) - (size_t)pos) {
+            rpc_send_error(req_id, "slot response too large", tx);
+            return;
+        }
+        pos += written;
+    }
+
+    int written = snprintf(buf + pos, sizeof(buf) - (size_t)pos, "]}}\n");
+    if (written > 0 && (size_t)written < sizeof(buf) - (size_t)pos) {
+        tx(buf, (size_t)(pos + written));
+    } else {
+        rpc_send_error(req_id, "slot response too large", tx);
+    }
 }
 
 static void cmd_set_finger_name(const char *line, int req_id, zw3021_rpc_tx_fn tx) {
@@ -376,7 +418,7 @@ static void cmd_get_enrolled(const char *line, int req_id, zw3021_rpc_tx_fn tx) 
     }
 
     bool has_template = false;
-    /* A refresh must have succeeded since the last template operation. */
+    /* Successful mutations update the cache; failed operations invalidate it. */
     bool valid = zw3021_get_enrolled((uint16_t)id, &has_template) == 0;
 
     char data[ZW3021_RPC_RESPONSE_MAX - 32];
@@ -420,6 +462,7 @@ static const struct rpc_command rpc_commands[] = {
     {"get_status", cmd_get_status},
     {"get_fingers", cmd_get_fingers},
     {"get_finger", cmd_get_finger},
+    {"get_slots", cmd_get_slots},
     {"update_finger", cmd_update_finger, true},
     {"delete_finger", cmd_delete_finger, true},
     {"set_finger_enter", cmd_set_finger_enter, true},

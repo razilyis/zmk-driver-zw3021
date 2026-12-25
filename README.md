@@ -297,6 +297,7 @@ Response: {"ok":true,"req_id":<int>,"data":{...}}
 | `get_status` | — | Management status, finger contact, capture progress and latest identification (below). |
 | `get_fingers` | — | `data.ids`: array of IDs with a stored string |
 | `get_finger` | `finger_id` | `data.has_value`, `data.enter`, `data.name` -- **never returns the string itself**, but `name` (see below) is returned as-is |
+| `get_slots` | — | compact five-slot UI snapshot: `data.s` contains `[id, has_value, enter, name, template_valid, has_template]` arrays; booleans are encoded as `0`/`1`, and the stored string itself is never returned |
 | `update_finger` | `finger_id`, `value` | writes/overwrites the string (write-only); at most 31 chars (`ZW3021_STORAGE_MAX_LEN - 1`), longer values are rejected with `value too long` |
 | `delete_finger` | `finger_id` | also clears the "send enter" flag; does **not** clear the display name |
 | `set_finger_enter` | `finger_id`, `enter` | toggles the per-ID "send enter" flag independently of the string |
@@ -305,8 +306,9 @@ Response: {"ok":true,"req_id":<int>,"data":{...}}
 | `enroll_start` | `finger_id`, `confirm_replace: true` | Starts enrollment after explicit confirmation. |
 | `enroll_status` | — | Same response as `get_status`. |
 | `refresh_enroll_map` | — | Reads sensor page 0. Wait for success before querying individual slots. |
-| `get_enrolled` | `finger_id` | `valid` and `has_template`. Every new request invalidates the previous bitmap until a refresh succeeds. |
+| `get_enrolled` | `finger_id` | `valid` and `has_template`. Invalid while a request runs or after a failure. Successful mutations update a previously valid bitmap. |
 
+`ble_ready` reports whether the negotiated BLE RPC parameters permit sensor operations.
 The status bar samples `finger` from INT (true, false or null on read failure).
 `match` reports `none`, `checking`, `matched`, `unmatched`, `timeout` or `error`.
 `match_id` identifies the matched slot. `match_seq` increments for each
@@ -411,6 +413,9 @@ independently, and chunks sized off the LL value failed with `-EMSGSIZE`
 and dropped part of the response stream on stacks whose MTU is smaller
 (e.g. macOS). Notify retries run on a dedicated work queue so their
 backoff sleeps can't stall Zephyr's shared system workqueue. On the
+transmit side, bytes are removed from the response ring only after the
+Bluetooth stack accepts the notification, and connection generations keep
+a disconnect/reconnect from consuming a new connection's data. On the
 receive side, a request whose bytes stop arriving mid-message is
 discarded after 5 seconds, and an over-long request is discarded up to
 its trailing newline (the BLE counterpart of the serial transport's
@@ -439,10 +444,9 @@ modal -- all from a Chrome or Edge tab, no software install required.
 
 Behavior notes:
 - Over Bluetooth, the page defers its initial slot fetch (as well as the
-  enroll / delete-template buttons) behind the ~6-second countdown
-  described under "Standalone BLE RPC": the fetch involves a real sensor
-  UART operation (`refresh_enroll_map`), which is unreliable until the
-  longer connection interval has been negotiated.
+  enroll / delete-template buttons) until firmware reports that the actual
+  negotiated connection interval is UART-safe. This replaces the old fixed
+  ~6-second countdown.
 - GATT writes start with large (180-byte) chunks and automatically fall
   back to 20-byte chunks if the stack rejects them (Web Bluetooth doesn't
   expose the ATT MTU), keeping command round trips short on the
@@ -587,17 +591,26 @@ No raw fingerprint image, template, or stored-string data is ever logged.
   36 slots originally, then 38 with LSHIFT, then 52 with the top-row
   symbols, now +2 for `.`/`,`) -- see its `mona2.dtsi` and both
   `mona2.keymap` files.
+- Virtual key press/release transitions are paced 35 ms apart. They cross
+  the split BLE position-state queue before becoming HID reports on the
+  central; substantially faster emission can overflow that queue and
+  intermittently drop characters from longer output strings.
 - `get_fingers` finds stored IDs by scanning 1..100 and checking each with
   `nvs_read` -- fine at this scale, but not how you'd enumerate a much
   larger ID space.
-- The standalone BLE RPC (`CONFIG_ZW3021_BLE_RPC`) needs a few seconds
-  after connecting before sensor operations (enrollment) are reliable:
+- The browser UI uses `get_slots` to fetch all five visible slots in one
+  BLE round trip. Its compact array form normally fits in one notification;
+  older firmware remains supported through the per-slot
+  `get_finger`/`get_enrolled` fallback.
+- The standalone BLE RPC (`CONFIG_ZW3021_BLE_RPC`) may need a few seconds
+  after connecting before sensor operations (enrollment) are enabled:
   the driver requests a much longer BLE connection interval on connect
   (see "Standalone BLE RPC" above) to stop it from disrupting the
   sensor's UART timing, and that renegotiation takes a few seconds to
-  land. `docs/index.html` disables the enroll button, defers its initial
-  slot fetch, and shows a countdown for the first 6 seconds after a
-  Bluetooth connection to cover this; USB has no such warm-up period.
+  land. Firmware exposes the negotiated state as `ble_ready` in
+  `get_status`, rejects sensor requests until it is safe, and
+  `docs/index.html` enables those operations only after observing that
+  state; USB has no such warm-up period.
 - `get_enrolled`'s bitmap-to-ID bit order (LSB-first per byte, i.e. bit 0
   of byte 0 = ID 0) is inferred from common practice for this sensor
   family, not stated explicitly in the protocol manual -- confirm it

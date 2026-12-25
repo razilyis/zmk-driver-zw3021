@@ -60,5 +60,10 @@ int zw3021_request_read_enrolled(void);
 /* Tracks queued and running management requests. */
 bool zw3021_is_busy(void);
 
-/* Returns -EAGAIN until a successful refresh following the last mutation. */
+/* True without a BLE RPC client, or after UART-safe parameters are negotiated. */
+bool zw3021_ble_rpc_sensor_ready(void);
+
+/* Returns -EAGAIN while a management request runs, before the first successful
+ * refresh, or after a failed mutation/refresh. Successful mutations update a
+ * previously valid bitmap. */
 int zw3021_get_enrolled(uint16_t id, bool *has_template);

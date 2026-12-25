@@ -66,7 +66,7 @@ BUILD_ASSERT(DT_NUM_INST_STATUS_OKAY(DT_DRV_COMPAT) <= 1, "zw3021: only one inst
  * relative to the enroll/identify timeouts below. */
 #define ZW3021_QUICK_CMD_TIMEOUT_MS 1000
 #define ZW3021_REARM_POLL_MS 20
-#define ZW3021_REARM_TIMEOUT_MS 3000
+#define ZW3021_REARM_TIMEOUT_MS 500
 
 #define ZW3021_RX_BUF_LEN 16
 
@@ -102,12 +102,13 @@ static struct zw3021_status status;
 /* Identification runs independently of the last management request. */
 static struct zw3021_match last_match = {.state = "none"};
 static bool editing_output;
+static bool identifying;
 
 /* Reserve the slot across a flash write without holding a spinlock over I/O.
  * A behavior can submit from a different context while RPC is running. */
 bool zw3021_begin_edit(void) {
     k_spinlock_key_t key = k_spin_lock(&state_lock);
-    bool available = !editing_output && !status.busy;
+    bool available = !editing_output && !status.busy && !identifying;
     if (available) {
         editing_output = true;
     }
@@ -531,13 +532,15 @@ static void zw3021_power_off_and_rearm(const struct zw3021_config *cfg) {
     LOG_INF("zw3021: VCC-D disabled");
 
     int64_t deadline = k_uptime_get() + ZW3021_REARM_TIMEOUT_MS;
-    while (gpio_pin_get_dt(&cfg->int_gpio) > 0) {
-        if (k_uptime_get() >= deadline) {
-            /* Rising-edge IRQ stays armed. A held finger cannot retrigger it. */
-            LOG_WRN("zw3021: INT still high, waiting for next rising edge");
-            break;
-        }
+    int pin_state;
+    while ((pin_state = gpio_pin_get_dt(&cfg->int_gpio)) > 0 &&
+           k_uptime_get() < deadline) {
         k_sleep(K_MSEC(ZW3021_REARM_POLL_MS));
+    }
+    if (pin_state < 0) {
+        LOG_WRN("zw3021: failed to read INT while re-arming: %d", pin_state);
+    } else if (pin_state > 0) {
+        LOG_DBG("zw3021: INT still active; continuing without blocking worker");
     }
 }
 
@@ -566,7 +569,8 @@ static void zw3021_power_off_and_rearm(const struct zw3021_config *cfg) {
 #define ZW3021_OUTPUT_SYMBOL_BASE 36 /* offsets 36-51, see zw3021_char_to_offset() */
 #define ZW3021_OUTPUT_SHIFT_OFFSET 52
 #define ZW3021_OUTPUT_ENTER_OFFSET 53
-#define ZW3021_KEYPRESS_GAP_MS 5
+/* Allow the split position-state queue and central HID path to drain. */
+#define ZW3021_KEYPRESS_GAP_MS 35
 /* Extra settle time before Enter, on top of the normal per-key gap:
  * the receiving app (e.g. a login form) needs a moment after the last
  * character's key-up to actually commit it to the field before Enter
@@ -719,6 +723,9 @@ static void zw3021_handle_finger_event(const struct device *dev) {
     }
 #endif
     zw3021_power_off_and_rearm(cfg);
+    key = k_spin_lock(&state_lock);
+    identifying = false;
+    k_spin_unlock(&state_lock, key);
 }
 
 static int zw3021_run_request(const struct zw3021_config *cfg, struct zw3021_status *req) {
@@ -781,8 +788,11 @@ int zw3021_submit(enum zw3021_request_type type, uint16_t id, uint32_t *sequence
     if (!zw3021_dev) {
         return -ENODEV;
     }
+    if (!zw3021_ble_rpc_sensor_ready()) {
+        return -EAGAIN;
+    }
     k_spinlock_key_t key = k_spin_lock(&state_lock);
-    if (status.busy || editing_output) {
+    if (status.busy || editing_output || identifying) {
         k_spin_unlock(&state_lock, key);
         LOG_WRN("zw3021: busy, dropping request (type=%d)", type);
         return -EBUSY;
@@ -795,7 +805,6 @@ int zw3021_submit(enum zw3021_request_type type, uint16_t id, uint32_t *sequence
         .id = id,
         .busy = true,
     };
-    zw3021_enrolled_bitmap_valid = false;
     if (sequence) {
         *sequence = status.sequence;
     }
@@ -816,6 +825,7 @@ struct zw3021_status zw3021_get_status(void) {
     k_spinlock_key_t key = k_spin_lock(&state_lock);
     struct zw3021_status snapshot = status;
     snapshot.match = last_match;
+    snapshot.busy = status.busy || identifying;
     k_spin_unlock(&state_lock, key);
     const struct zw3021_config *cfg = zw3021_dev ? zw3021_dev->config : NULL;
     snapshot.finger = cfg ? gpio_pin_get_dt(&cfg->int_gpio) : -ENODEV;
@@ -824,12 +834,16 @@ struct zw3021_status zw3021_get_status(void) {
 
 bool zw3021_is_busy(void) { return zw3021_get_status().busy; }
 
+#if !IS_ENABLED(CONFIG_ZW3021_BLE_RPC)
+bool zw3021_ble_rpc_sensor_ready(void) { return true; }
+#endif
+
 int zw3021_get_enrolled(uint16_t id, bool *has_template) {
     if (id >= ZW3021_INDEX_TABLE_LEN * 8) {
         return -EINVAL;
     }
     k_spinlock_key_t key = k_spin_lock(&state_lock);
-    bool valid = zw3021_enrolled_bitmap_valid;
+    bool valid = zw3021_enrolled_bitmap_valid && !status.busy;
     *has_template = valid && ((zw3021_enrolled_bitmap[id / 8] >> (id % 8)) & 1);
     k_spin_unlock(&state_lock, key);
     return valid ? 0 : -EAGAIN;
@@ -850,13 +864,6 @@ static void zw3021_thread_fn(void *p1, void *p2, void *p3) {
     for (;;) {
         k_poll(events, ARRAY_SIZE(events), K_FOREVER);
 
-        if (events[0].state == K_POLL_STATE_SEM_AVAILABLE) {
-            k_sem_take(&zw3021_finger_sem, K_NO_WAIT);
-            if (zw3021_dev != NULL) {
-                zw3021_handle_finger_event(zw3021_dev);
-            }
-        }
-
         if (events[1].state == K_POLL_STATE_SEM_AVAILABLE) {
             k_sem_take(&zw3021_request_sem, K_NO_WAIT);
             struct zw3021_status req = zw3021_get_status();
@@ -866,24 +873,39 @@ static void zw3021_thread_fn(void *p1, void *p2, void *p3) {
             } else if (ret != 0) {
                 LOG_WRN("zw3021: request %d id=%u failed: %d", req.type, req.id, ret);
             }
+            zw3021_power_off_and_rearm(zw3021_dev->config);
             k_spinlock_key_t key = k_spin_lock(&state_lock);
+            if (req.type != ZW3021_REQ_READ_ENROLLED) {
+                if (ret != 0) {
+                    zw3021_enrolled_bitmap_valid = false;
+                } else if (req.type == ZW3021_REQ_CLEAR) {
+                    memset(zw3021_enrolled_bitmap, 0, sizeof(zw3021_enrolled_bitmap));
+                    zw3021_enrolled_bitmap_valid = true;
+                } else if (zw3021_enrolled_bitmap_valid) {
+                    if (req.type == ZW3021_REQ_ENROLL) {
+                        zw3021_enrolled_bitmap[req.id / 8] |= BIT(req.id % 8);
+                    } else {
+                        zw3021_enrolled_bitmap[req.id / 8] &= ~BIT(req.id % 8);
+                    }
+                }
+            } else if (ret != 0) {
+                zw3021_enrolled_bitmap_valid = false;
+            }
             status.result = ret;
             status.storage_error = req.storage_error;
             status.busy = false;
             k_spin_unlock(&state_lock, key);
-            zw3021_power_off_and_rearm(zw3021_dev->config);
+        }
+
+        if (events[0].state == K_POLL_STATE_SEM_AVAILABLE) {
+            k_sem_take(&zw3021_finger_sem, K_NO_WAIT);
+            if (zw3021_dev != NULL) {
+                zw3021_handle_finger_event(zw3021_dev);
+            }
         }
 
         events[0].state = K_POLL_STATE_NOT_READY;
         events[1].state = K_POLL_STATE_NOT_READY;
-
-        /* Discard any extra finger triggers queued while we were busy
-         * (e.g. the finger lifts/places during an enroll's own capture
-         * cycles), so they don't immediately kick off a stray identify.
-         */
-        while (k_sem_take(&zw3021_finger_sem, K_NO_WAIT) == 0) {
-            /* drain */
-        }
     }
 }
 
@@ -895,7 +917,11 @@ static void zw3021_int_handler(const struct device *port, struct gpio_callback *
     ARG_UNUSED(cb);
     ARG_UNUSED(pins);
 
-    k_sem_give(&zw3021_finger_sem);
+    k_spinlock_key_t key = k_spin_lock(&state_lock);
+    bool available = zw3021_dev != NULL && !status.busy && !editing_output && !identifying;
+    if (available) identifying = true;
+    k_spin_unlock(&state_lock, key);
+    if (available) k_sem_give(&zw3021_finger_sem);
 }
 
 static int zw3021_init(const struct device *dev) {

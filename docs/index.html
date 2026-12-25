@@ -1032,9 +1032,10 @@
       this.port = null;
       this.reader = null;
       this.writer = null;
-      for (const { reject, timeoutId } of this.pending.values()) {
-        clearTimeout(timeoutId);
-        reject(new Error("切断されました"));
+      for (const entry of this.pending.values()) {
+        entry.active = false;
+        clearTimeout(entry.timeoutId);
+        entry.reject(new Error("切断されました"));
       }
       this.pending.clear();
     }
@@ -1078,6 +1079,7 @@
         if (msg.ok === false) this.onLog("err", "対応するリクエストのないエラー: " + (msg.message || ""));
         return;
       }
+      entry.active = false;
       this.pending.delete(msg.req_id);
       clearTimeout(entry.timeoutId);
       if (msg.ok) entry.resolve(msg.data || {});
@@ -1091,18 +1093,24 @@
       const line = JSON.stringify(payload);
 
       return new Promise((resolve, reject) => {
-        const timeoutId = setTimeout(() => {
-          this.pending.delete(reqId);
-          reject(new Error(cmd + " への応答がタイムアウトしました"));
-        }, COMMAND_TIMEOUT_MS);
-        this.pending.set(reqId, { resolve, reject, timeoutId });
+        const entry = { resolve, reject, timeoutId: null, active: true };
+        this.pending.set(reqId, entry);
 
         if (cmd !== "get_status") {
           this.onLog("tx", JSON.stringify({ cmd, req_id: reqId, finger_id: payload.finger_id }));
         }
         const bytes = new TextEncoder().encode(line + "\n");
-        this.writer.write(bytes).catch((e) => {
-          clearTimeout(timeoutId);
+        this.writer.write(bytes).then(() => {
+          if (!entry.active || this.pending.get(reqId) !== entry) return;
+          entry.timeoutId = setTimeout(() => {
+            entry.active = false;
+            this.pending.delete(reqId);
+            reject(new Error(cmd + " への応答がタイムアウトしました"));
+          }, COMMAND_TIMEOUT_MS);
+        }).catch((e) => {
+          if (!entry.active) return;
+          entry.active = false;
+          clearTimeout(entry.timeoutId);
           this.pending.delete(reqId);
           reject(e);
         });
@@ -1154,9 +1162,9 @@
       // brace-balance JSON framing (confirmed on real hardware).
       this._writeQueue = Promise.resolve();
       this._chunkSize = BLE_WRITE_CHUNK_INITIAL; /* falls back to BLE_WRITE_CHUNK_MIN on rejection */
-      const decoder = new TextDecoder();
+      this.decoder = new TextDecoder();
       this._onValueChanged = (event) => {
-        this.rxBuffer += decoder.decode(event.target.value, { stream: true });
+        this.rxBuffer += this.decoder.decode(event.target.value, { stream: true });
         this._drainBuffer();
       };
     }
@@ -1194,9 +1202,12 @@
       this.device = null;
       this.requestChar = null;
       this.responseChar = null;
-      for (const { reject, timeoutId } of this.pending.values()) {
-        clearTimeout(timeoutId);
-        reject(new Error("切断されました"));
+      this.rxBuffer = "";
+      this.decoder = new TextDecoder();
+      for (const entry of this.pending.values()) {
+        entry.active = false;
+        clearTimeout(entry.timeoutId);
+        entry.reject(new Error("切断されました"));
       }
       this.pending.clear();
     }
@@ -1229,6 +1240,7 @@
         if (msg.ok === false) this.onLog("err", "対応するリクエストのないエラー: " + (msg.message || ""));
         return;
       }
+      entry.active = false;
       this.pending.delete(msg.req_id);
       clearTimeout(entry.timeoutId);
       if (msg.ok) entry.resolve(msg.data || {});
@@ -1255,10 +1267,12 @@
       }
     }
 
-    _writeChunked(bytes) {
+    _writeChunked(bytes, isActive) {
       const doWrite = async () => {
+        if (!isActive()) throw new DOMException("送信はキャンセルされました", "AbortError");
         let offset = 0;
         while (offset < bytes.length) {
+          if (!isActive()) throw new DOMException("送信はキャンセルされました", "AbortError");
           const chunk = bytes.slice(offset, offset + this._chunkSize);
           try {
             await this._writeOnce(chunk);
@@ -1291,18 +1305,26 @@
       const line = JSON.stringify(payload);
 
       return new Promise((resolve, reject) => {
-        const timeoutId = setTimeout(() => {
-          this.pending.delete(reqId);
-          reject(new Error(cmd + " への応答がタイムアウトしました"));
-        }, COMMAND_TIMEOUT_MS);
-        this.pending.set(reqId, { resolve, reject, timeoutId });
+        const entry = { resolve, reject, timeoutId: null, active: true };
+        this.pending.set(reqId, entry);
 
         if (cmd !== "get_status") {
           this.onLog("tx", JSON.stringify({ cmd, req_id: reqId, finger_id: payload.finger_id }));
         }
         const bytes = new TextEncoder().encode(line + "\n");
-        this._writeChunked(bytes).catch((e) => {
-          clearTimeout(timeoutId);
+        const isActive = () =>
+          entry.active && this.pending.get(reqId) === entry && !!this.requestChar;
+        this._writeChunked(bytes, isActive).then(() => {
+          if (!isActive()) return;
+          entry.timeoutId = setTimeout(() => {
+            entry.active = false;
+            this.pending.delete(reqId);
+            reject(new Error(cmd + " への応答がタイムアウトしました"));
+          }, COMMAND_TIMEOUT_MS);
+        }).catch((e) => {
+          if (!entry.active) return;
+          entry.active = false;
+          clearTimeout(entry.timeoutId);
           this.pending.delete(reqId);
           reject(e);
         });
@@ -1353,33 +1375,49 @@
   // UART timing, but that renegotiation takes a few seconds. Sensor
   // operations (enrollment) attempted before it completes can fail/
   // time out. USB (Web Serial) has no such warm-up period.
-  const BLE_STABILIZE_SECONDS = 6;
-  let bleStabilizeTimer = null;
+  const BLE_READY_TIMEOUT_MS = 15000;
+  let bleReadyWaitGeneration = 0;
+  let bleReadyPending = false;
 
   function updateActions() {
-    const locked = !rpc || actionPending || bleStabilizeTimer !== null;
+    const locked = !rpc || actionPending || bleReadyPending;
     for (const id of ["slotSaveBtn", "slotDeleteBtn", "slotEnrollBtn", "slotDeleteTemplateBtn",
                       "slotDeleteBothBtn", "refreshFingersBtn"]) {
       el(id).disabled = locked;
     }
   }
 
-  function startBleStabilizeCountdown() {
+  async function startBleStabilizeCountdown() {
+    const generation = ++bleReadyWaitGeneration;
+    const client = rpc;
     const note = el("bleStabilizeNote");
-    let remaining = BLE_STABILIZE_SECONDS;
-    note.style.display = "block";
-    note.textContent = "Bluetooth接続の安定を待っています…";
-    bleStabilizeTimer = setInterval(() => {
-      remaining--;
-      note.textContent = "Bluetooth接続の安定を待っています（あと" + remaining + "秒）";
-      if (remaining <= 0) {
-        clearInterval(bleStabilizeTimer);
-        bleStabilizeTimer = null;
-        note.style.display = "none";
-        refreshFingers();
-      }
-    }, 1000);
+    const startedAt = Date.now();
+    bleReadyPending = true;
     updateActions();
+    note.style.display = "block";
+    note.textContent = "Bluetooth接続パラメータの確定を待っています…";
+    while (generation === bleReadyWaitGeneration && rpc === client) {
+      try {
+        const state = await client.send("get_status");
+        if (generation !== bleReadyWaitGeneration || rpc !== client) return;
+        renderLiveStatus(state);
+        if (state.ble_ready === true ||
+            (state.ble_ready === undefined && Date.now() - startedAt >= 6000)) {
+          bleReadyPending = false;
+          note.style.display = "none";
+          updateActions();
+          await refreshFingers();
+          return;
+        }
+      } catch (e) {
+        if (generation !== bleReadyWaitGeneration || rpc !== client) return;
+      }
+      if (Date.now() - startedAt >= BLE_READY_TIMEOUT_MS) {
+        note.textContent = "安全なBluetooth接続パラメータを確認できませんでした。再接続してください。";
+        return;
+      }
+      await sleep(500);
+    }
   }
 
   function clearValue() {
@@ -1400,15 +1438,14 @@
     if (connected) {
       if (rpc.label === "Bluetooth") {
         startBleStabilizeCountdown();
-        startStatusPolling();
       } else {
         refreshFingers();
       }
       return;
     }
     stopStatusPolling();
-    clearInterval(bleStabilizeTimer);
-    bleStabilizeTimer = null;
+    bleReadyWaitGeneration++;
+    bleReadyPending = false;
     el("bleStabilizeNote").style.display = "none";
     clearInterval(enrollElapsedTimer);
     enrollModal.classList.remove("visible");
@@ -1611,7 +1648,7 @@
   // Each action owns a single transport. Late responses from a disconnected
   // session must never update a new session or send commands to its device.
   async function runAction(action) {
-    if (!rpc || actionPending || bleStabilizeTimer !== null) return;
+    if (!rpc || actionPending || bleReadyPending) return;
     const client = rpc;
     actionPending = true;
     updateActions();
@@ -1708,6 +1745,24 @@
       valid = true;
     } catch (e) {
       if (rpc === client) showToast("指紋一覧を取得できません。 " + e.message, true);
+    }
+    if (rpc !== client) return;
+    try {
+      const data = await client.send("get_slots");
+      if (rpc !== client) return;
+      if (!Array.isArray(data.s) || data.s.length !== SLOT_IDS.length ||
+          !SLOT_IDS.every(id => data.s.some(row => Array.isArray(row) && row.length === 6 &&
+            row[0] === id && [row[1], row[2], row[4], row[5]].every(v => v === 0 || v === 1) &&
+            typeof row[3] === "string"))) throw new Error("スロット応答が不正です。");
+      for (const [id, hasValue, enter, name, templateValid, hasTemplate] of data.s) {
+        slotInfo.set(id, { hasValue: !!hasValue, enter: !!enter, name,
+          templateValid: valid && !!templateValid, hasTemplate: valid && !!hasTemplate });
+        renderSlotStatus(id);
+        if (selectedSlot === id) refreshSlotDetail(id);
+      }
+      return;
+    } catch (e) {
+      // Older firmware: preserve the per-slot fallback.
     }
     for (const id of SLOT_IDS) {
       if (rpc !== client) return;

@@ -23,6 +23,7 @@
  * without first pairing with the physical device.
  */
 
+#include "zw3021.h"
 #include "zw3021_rpc_commands.h"
 
 #include <string.h>
@@ -35,6 +36,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/settings/settings.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/ring_buffer.h>
 
 LOG_MODULE_REGISTER(zw3021_ble_rpc, CONFIG_ZMK_LOG_LEVEL);
@@ -48,8 +50,9 @@ LOG_MODULE_REGISTER(zw3021_ble_rpc, CONFIG_ZMK_LOG_LEVEL);
     BT_UUID_128_ENCODE(0xa11fbda1, 0x5857, 0x4073, 0xa78d, 0x1597c55edb0e)
 
 #define ZW3021_BLE_LINE_MAX 176
-#define ZW3021_BLE_TX_RINGBUF_LEN 512
-/* Larger status responses span multiple MTU-limited notifications. */
+#define ZW3021_BLE_TX_RINGBUF_LEN 1024
+/* One notification chunk. Larger responses (notably get_slots) remain
+ * newline-framed in the ring and are emitted over several notifications. */
 #define ZW3021_BLE_TX_CHUNK_MAX 224
 /* Discard a partial request if no byte has arrived for this long (the BLE
  * counterpart of serial_rpc.c's stale-partial discard -- without it, a
@@ -78,6 +81,10 @@ static struct bt_conn *ble_rpc_conn;
 static struct bt_le_ext_adv *ble_rpc_adv;
 
 RING_BUF_DECLARE(tx_ring_buf, ZW3021_BLE_TX_RINGBUF_LEN);
+static struct k_spinlock tx_state_lock;
+static uint32_t tx_connection_generation;
+static struct k_work_q zw3021_ble_tx_wq;
+static atomic_t ble_rpc_conn_params_ready;
 
 /* Only touched by tx_work_handler, which runs exclusively on the dedicated
  * tx work queue below -- effectively single-threaded. */
@@ -100,17 +107,31 @@ static uint16_t notify_size_for_conn(struct bt_conn *conn) {
 static void tx_work_handler(struct k_work *work) {
     ARG_UNUSED(work);
 
-    if (!ble_rpc_conn) {
-        ring_buf_reset(&tx_ring_buf);
-        return;
-    }
+    for (;;) {
+        struct bt_conn *conn = NULL;
+        uint32_t generation;
 
-    uint16_t chunk_size = notify_size_for_conn(ble_rpc_conn);
+        k_spinlock_key_t key = k_spin_lock(&tx_state_lock);
+        if (ble_rpc_conn) {
+            conn = bt_conn_ref(ble_rpc_conn);
+        }
+        generation = tx_connection_generation;
+        k_spin_unlock(&tx_state_lock, key);
 
-    while (ring_buf_size_get(&tx_ring_buf) > 0) {
-        uint32_t got = ring_buf_get(&tx_ring_buf, tx_chunk, chunk_size);
+        if (!conn) {
+            return;
+        }
+
+        uint16_t chunk_size = notify_size_for_conn(conn);
+        key = k_spin_lock(&tx_state_lock);
+        bool current_connection =
+            ble_rpc_conn == conn && tx_connection_generation == generation;
+        uint32_t got =
+            current_connection ? ring_buf_peek(&tx_ring_buf, tx_chunk, chunk_size) : 0;
+        k_spin_unlock(&tx_state_lock, key);
         if (got == 0) {
-            break;
+            bt_conn_unref(conn);
+            return;
         }
 
         struct bt_gatt_notify_params params = {0};
@@ -122,7 +143,7 @@ static void tx_work_handler(struct k_work *work) {
         int attempts = 5;
         int err;
         do {
-            err = bt_gatt_notify_cb(ble_rpc_conn, &params);
+            err = bt_gatt_notify_cb(conn, &params);
             if (err == 0 || err == -ENOTCONN) {
                 break;
             }
@@ -130,43 +151,63 @@ static void tx_work_handler(struct k_work *work) {
         } while (attempts-- > 0);
 
         if (err) {
-            LOG_WRN("zw3021: BLE RPC notify failed: %d", err);
-            break;
+            bt_conn_unref(conn);
+            if (err != -ENOTCONN) {
+                LOG_WRN("zw3021: BLE RPC notify deferred: %d", err);
+                k_work_reschedule_for_queue(&zw3021_ble_tx_wq,
+                                            k_work_delayable_from_work(work), K_MSEC(100));
+            }
+            return;
+        }
+
+        /* Remove bytes only after the stack has accepted the notification.
+         * If a disconnect/reconnect reset the ring while notify was in
+         * progress, the generation mismatch prevents us from consuming bytes
+         * belonging to the new connection. */
+        key = k_spin_lock(&tx_state_lock);
+        bool same_connection =
+            ble_rpc_conn == conn && tx_connection_generation == generation;
+        if (same_connection) {
+            ring_buf_get(&tx_ring_buf, NULL, got);
+        }
+        bool more = same_connection && ring_buf_size_get(&tx_ring_buf) > 0;
+        k_spin_unlock(&tx_state_lock, key);
+        bt_conn_unref(conn);
+
+        if (!more) {
+            return;
         }
     }
 }
 
-static K_WORK_DEFINE(tx_work, tx_work_handler);
+static K_WORK_DELAYABLE_DEFINE(tx_work, tx_work_handler);
 
 /* Dedicated work queue: tx_work_handler k_sleep()s while retrying congested
  * notifies (up to ~120ms per chunk), which must not stall the shared system
  * work queue that ZMK itself and Zephyr's BT host run deferred work on. */
 static K_THREAD_STACK_DEFINE(zw3021_ble_tx_wq_stack, 1024);
-static struct k_work_q zw3021_ble_tx_wq;
-
-static struct k_spinlock tx_ring_lock;
 
 static void ble_rpc_transmit(const char *data, size_t len) {
-    if (!ble_rpc_conn) {
-        return;
-    }
     /* All-or-nothing put, serialized across the two producer contexts (the
      * RPC processing thread, and framing errors sent from BT RX context):
      * a partial or interleaved put would corrupt the newline framing of
      * every response after it, while dropping a whole line only times out
      * the one command it belonged to. */
-    k_spinlock_key_t key = k_spin_lock(&tx_ring_lock);
-    bool fits = ring_buf_space_get(&tx_ring_buf) >= len;
+    k_spinlock_key_t key = k_spin_lock(&tx_state_lock);
+    bool connected = ble_rpc_conn != NULL;
+    bool fits = connected && ring_buf_space_get(&tx_ring_buf) >= len;
     if (fits) {
         ring_buf_put(&tx_ring_buf, (const uint8_t *)data, len);
     }
-    k_spin_unlock(&tx_ring_lock, key);
+    k_spin_unlock(&tx_state_lock, key);
 
     if (!fits) {
-        LOG_WRN("zw3021: BLE RPC tx ring full, dropping response");
+        if (connected) {
+            LOG_WRN("zw3021: BLE RPC tx ring full, dropping response");
+        }
         return;
     }
-    k_work_submit_to_queue(&zw3021_ble_tx_wq, &tx_work);
+    k_work_reschedule_for_queue(&zw3021_ble_tx_wq, &tx_work, K_NO_WAIT);
 }
 
 static void rx_reset(void) {
@@ -344,12 +385,25 @@ static void schedule_advertising_start(uint32_t delay_ms) {
 
 static void on_ext_adv_connected(struct bt_le_ext_adv *adv, struct bt_le_ext_adv_connected_info *info) {
     ARG_UNUSED(adv);
-    ble_rpc_conn = info->conn;
+    struct bt_conn *new_conn = bt_conn_ref(info->conn);
+    struct bt_conn *old_conn;
+
+    k_spinlock_key_t key = k_spin_lock(&tx_state_lock);
+    old_conn = ble_rpc_conn;
+    ble_rpc_conn = new_conn;
+    tx_connection_generation++;
+    ring_buf_reset(&tx_ring_buf);
+    atomic_clear(&ble_rpc_conn_params_ready);
+    k_spin_unlock(&tx_state_lock, key);
+    if (old_conn) {
+        bt_conn_unref(old_conn);
+    }
+
     LOG_INF("zw3021: BLE RPC client connected");
 
     int err = bt_conn_le_param_update(
-        ble_rpc_conn, BT_LE_CONN_PARAM(BLE_RPC_CONN_INTERVAL_MIN, BLE_RPC_CONN_INTERVAL_MAX,
-                                        BLE_RPC_CONN_LATENCY, BLE_RPC_CONN_TIMEOUT));
+        info->conn, BT_LE_CONN_PARAM(BLE_RPC_CONN_INTERVAL_MIN, BLE_RPC_CONN_INTERVAL_MAX,
+                                    BLE_RPC_CONN_LATENCY, BLE_RPC_CONN_TIMEOUT));
     if (err) {
         LOG_WRN("zw3021: BLE RPC connection param update request failed: %d", err);
     }
@@ -361,25 +415,42 @@ static struct bt_le_ext_adv_cb ext_adv_cb = {
 
 static void on_disconnected(struct bt_conn *conn, uint8_t reason) {
     ARG_UNUSED(reason);
-    if (conn != ble_rpc_conn) {
+    struct bt_conn *old_conn = NULL;
+
+    k_spinlock_key_t key = k_spin_lock(&tx_state_lock);
+    if (conn == ble_rpc_conn) {
+        old_conn = ble_rpc_conn;
+        ble_rpc_conn = NULL;
+        tx_connection_generation++;
+        ring_buf_reset(&tx_ring_buf);
+    }
+    k_spin_unlock(&tx_state_lock, key);
+
+    if (!old_conn) {
         return;
     }
     LOG_INF("zw3021: BLE RPC client disconnected");
-    ble_rpc_conn = NULL;
-    ring_buf_reset(&tx_ring_buf);
+    bt_conn_unref(old_conn);
     rx_reset();
     rx_discard = false;
     k_msgq_purge(&zw3021_ble_rpc_msgq);
     schedule_advertising_start(BLE_RPC_ADV_RETRY_INITIAL_DELAY_MS);
 }
 
-/* Diagnostic only: bt_conn_le_param_update() above is just a request --
+/* bt_conn_le_param_update() above is just a request --
  * the central can ignore or partially honor it. Log what was actually
  * negotiated so real hardware testing can confirm whether the longer
  * interval requested in on_ext_adv_connected() actually took effect. */
 static void on_le_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t latency,
                                  uint16_t timeout) {
-    if (conn != ble_rpc_conn) {
+    k_spinlock_key_t key = k_spin_lock(&tx_state_lock);
+    bool current = conn == ble_rpc_conn;
+    if (current) {
+        atomic_set(&ble_rpc_conn_params_ready,
+                   interval >= BLE_RPC_CONN_INTERVAL_MIN && latency == BLE_RPC_CONN_LATENCY);
+    }
+    k_spin_unlock(&tx_state_lock, key);
+    if (!current) {
         return;
     }
     LOG_INF("zw3021: BLE RPC conn params updated: interval=%u (%u ms) latency=%u timeout=%u (%u ms)",
@@ -390,6 +461,13 @@ BT_CONN_CB_DEFINE(zw3021_ble_rpc_conn_cb) = {
     .disconnected = on_disconnected,
     .le_param_updated = on_le_param_updated,
 };
+
+bool zw3021_ble_rpc_sensor_ready(void) {
+    k_spinlock_key_t key = k_spin_lock(&tx_state_lock);
+    bool ready = ble_rpc_conn == NULL || atomic_get(&ble_rpc_conn_params_ready) != 0;
+    k_spin_unlock(&tx_state_lock, key);
+    return ready;
+}
 
 /* No device-name field here: FLAGS (3 bytes) + a 128-bit service UUID
  * (18 bytes) already use most of the legacy 31-byte advertising payload
